@@ -1,5 +1,7 @@
 # Build output
 /build/
+/sowa
+/sowa-security
 
 # Go
 *.exe
@@ -22,10 +24,6 @@ vendor/
 .DS_Store
 Thumbs.db
 
-# Data (runtime)
-/data/config/config.json
-/data/config/stats.json
-/data/config/sessions.json
-/data/config/querylog.json
-/data/blacklist/*.txt
-/data/whitelist/*.txt
+# Everything the program writes: settings with the password hash, private
+# keys, statistics, logs and downloaded filter lists
+/data/

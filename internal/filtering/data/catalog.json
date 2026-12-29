@@ -1,0 +1,784 @@
+[
+ {
+  "id": "agh-24",
+  "name": "1Hosts (Lite)",
+  "description": "List for blocking pesky ads, trackers, and malware. Balanced version: set & forget, doesn't hamper user experience.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_24.txt",
+  "homepage": "https://badmojr.github.io/1Hosts/",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-70",
+  "name": "1Hosts (Xtra)",
+  "description": "Aggressive version - maximum blocking against emerging privacy threats. May (occasionally) disrupt legit sites or services.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_70.txt",
+  "homepage": "https://badmojr.github.io/1Hosts/",
+  "category": "general",
+  "languages": [],
+  "problematic": true,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-1",
+  "name": "AdGuard DNS filter",
+  "description": "List composed of several filters (AdGuard Base filter, Social Media filter, Tracking Protection filter, Mobile Ads filter, EasyList and EasyPrivacy) and simplified specifically to be better compatible with DNS-level ad blocking",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
+  "homepage": "https://github.com/AdguardTeam/AdGuardSDNSFilter",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-59",
+  "name": "AdGuard DNS Popup Hosts filter",
+  "description": "Filter includes rules for sites that open in a new window, composed from AdGuard, EasyList, ABPindo filters and improved for compatibility with DNS-level pop-up blocking.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_59.txt",
+  "homepage": "https://github.com/AdguardTeam/AdGuardSDNSFilter",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-53",
+  "name": "AWAvenue Ads Rule",
+  "description": "Uses Adblock syntax to fight against various advertising SDKs in Android apps on the network level, preventing them from loading.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_53.txt",
+  "homepage": "https://awavenue.top/",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-4",
+  "name": "Dan Pollock's List",
+  "description": "List for blocking ads and preventing user tracking",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_4.txt",
+  "homepage": "https://someonewhocares.org/",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-34",
+  "name": "HaGeZi's Normal Blocklist",
+  "description": "Broom - Cleans the Internet and protects your privacy! Blocks Ads, Affiliate, Tracking, Metrics, Telemetry, Phishing, Malware, Scam, Fake, Coins and other Crap.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_34.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-48",
+  "name": "HaGeZi's Pro Blocklist",
+  "description": "Big broom - Cleans the Internet and protects your privacy! Blocks Ads, Affiliate, Tracking, Metrics, Telemetry, Phishing, Malware, Scam, Fake, Coins and other Crap.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_48.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-51",
+  "name": "HaGeZi's Pro++ Blocklist",
+  "description": "Sweeper - Aggressive cleans the Internet and protects your privacy! Blocks Ads, Affiliate, Tracking, Metrics, Telemetry, Phishing, Malware, Scam, Fake, Coins and other Crap.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_51.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "general",
+  "languages": [],
+  "problematic": true,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-49",
+  "name": "HaGeZi's Ultimate Blocklist",
+  "description": "Ultimate Sweeper - Strictly cleans the Internet and protects your privacy! Blocks Ads, Affiliate, Tracking (+Referral), Metrics, Telemetry, Phishing, Malware, Scam, Free Hoster, Fake, Coins and other Crap.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_49.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "general",
+  "languages": [],
+  "problematic": true,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-27",
+  "name": "OISD Blocklist Big",
+  "description": "List for blocking ads and trackers. Prioritizes functionality over blocking. Risks of incorrect blocking are higher than in the small version of OISD Blocklist.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_27.txt",
+  "homepage": "https://oisd.nl/",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-5",
+  "name": "OISD Blocklist Small",
+  "description": "List for blocking ads and trackers. Prioritizes functionality over blocking.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_5.txt",
+  "homepage": "https://oisd.nl/",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-3",
+  "name": "Peter Lowe's Blocklist",
+  "description": "Blocklist with hostnames of ad and tracking servers",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_3.txt",
+  "homepage": "https://pgl.yoyo.org/adservers/",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-69",
+  "name": "ShadowWhisperer Tracking List",
+  "description": "Blocks domains related to analytics, diagnostics, metrics, location, and public IP detection.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_69.txt",
+  "homepage": "https://github.com/ShadowWhisperer/BlockLists",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-33",
+  "name": "Steven Black's List",
+  "description": "Unified hosts file (adware + malware).",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_33.txt",
+  "homepage": "https://github.com/StevenBlack/hosts",
+  "category": "general",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-12",
+  "name": "Dandelion Sprout's Anti-Malware List",
+  "description": "Dandelion Sprout's Anti-Malware List (DNS filtering in AdGuard Home, AdGuard for Android, and AdGuard for Windows)",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_12.txt",
+  "homepage": "https://github.com/DandelionSprout/adfilt",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-55",
+  "name": "HaGeZi's Badware Hoster Blocklist",
+  "description": "Blocks known free hosters that also host badware via user content to prevent the use of these hosters for malicious purposes.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_55.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-71",
+  "name": "HaGeZi's DNS Rebind Protection",
+  "description": "DNS Rebind Protection is a security mechanism that prevents attackers from manipulating DNS responses to make a domain resolve to private or local IP addresses, thereby blocking malicious scripts from accessing internal networks through DNS rebinding attacks.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_71.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-54",
+  "name": "HaGeZi's DynDNS Blocklist",
+  "description": "Blocks dynamic DNS services to protect against malicious use in phishing campaigns and others.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_54.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-52",
+  "name": "HaGeZi's Encrypted DNS/VPN/TOR/Proxy Bypass",
+  "description": "Prevents methods to bypass your DNS, blocks encrypted DNS, VPN, TOR, and proxies. Prevention of bypassing is not guaranteed.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_52.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists#bypass",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-56",
+  "name": "HaGeZi's The World's Most Abused TLDs",
+  "description": "The Top Most Abused Top Level Domains, merged from HaGeZi, Yokoffing, DandelionSprout and SpamHAUS.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_56.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "security",
+  "languages": [],
+  "problematic": true,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-44",
+  "name": "HaGeZi's Threat Intelligence Feeds",
+  "description": "Increases security significantly! Blocks Malware, Cryptojacking, Spam, Scam and Phishing.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_44.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-68",
+  "name": "HaGeZi's URL Shortener Blocklist",
+  "description": "Blocks URL shorteners.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_68.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-11",
+  "name": "Malicious URL Blocklist (URLHaus)",
+  "description": "Blocklist of malicious websites based on the Database dump of Abuse.ch URLhaus",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_11.txt",
+  "homepage": "https://urlhaus.abuse.ch/",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-8",
+  "name": "NoCoin Filter List",
+  "description": "List for blocking browser-based crypto mining",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_8.txt",
+  "homepage": "https://github.com/hoshsadiq/adblock-nocoin-list/",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-18",
+  "name": "Phishing Army",
+  "description": "The blocklist to filter phishing domains",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_18.txt",
+  "homepage": "https://phishing.army/",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-30",
+  "name": "Phishing URL Blocklist (PhishTank and OpenPhish)",
+  "description": "Blocklist of phishing websites, based on PhishTank and OpenPhish lists",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_30.txt",
+  "homepage": "https://gitlab.com/malware-filter/phishing-filter",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-10",
+  "name": "Scam Blocklist by DurableNapkin",
+  "description": "List for blocking untrustworthy websites",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_10.txt",
+  "homepage": "https://github.com/durablenapkin/scamblocklist",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-42",
+  "name": "ShadowWhisperer's Malware List",
+  "description": "Malicious Sites, PUPs, Malware, Browser Hijackers, Phishing Sites",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_42.txt",
+  "homepage": "https://github.com/ShadowWhisperer/BlockLists",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-31",
+  "name": "Stalkerware Indicators List",
+  "description": "Indicators of compromise on Stalkerware applications for Android and iOS.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_31.txt",
+  "homepage": "https://github.com/AssoEchap/stalkerware-indicators",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-9",
+  "name": "The Big List of Hacked Malware Web Sites",
+  "description": "List of websites that are hacked with malware, ransomware or trojans",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_9.txt",
+  "homepage": "https://github.com/mitchellkrogza/The-Big-List-of-Hacked-Malware-Web-Sites",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-50",
+  "name": "uBlock₀ filters – Badware risks",
+  "description": "For sites documented to put users at risk of installing adware/crapware/malware, having login credentials stolen, etc. The purpose is to at least ensure a user is warned of the risks ahead.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_50.txt",
+  "homepage": "https://github.com/uBlockOrigin/uAssets",
+  "category": "security",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-39",
+  "name": "Dandelion Sprout's Anti Push Notifications",
+  "description": "Aims to remove push notifications on sites. Combines eligible rules from AdGuard Popups Filter's anti-push sections and Fanboy's Notifications Blocking List.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_39.txt",
+  "homepage": "https://github.com/DandelionSprout/adfilt",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-6",
+  "name": "Dandelion Sprout's Game Console Adblock List",
+  "description": "List for blocking ads on videogame consoles that use AdGuard Home",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_6.txt",
+  "homepage": "https://github.com/DandelionSprout/adfilt",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-45",
+  "name": "HaGeZi's Allowlist Referral",
+  "description": "This list unblocks affiliate & tracking referral links that appear in mails, search results etc.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_45.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists#referral",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-46",
+  "name": "HaGeZi's Anti-Piracy Blocklist",
+  "description": "Blocks websites and services that are mainly used for illegal distribution of copyrighted content.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_46.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists#piracy",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-67",
+  "name": "HaGeZi's Apple Tracker Blocklist",
+  "description": "Blocks Apple native broadband trackers that track your activity.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_67.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-47",
+  "name": "HaGeZi's Gambling Blocklist",
+  "description": "Blocks gambling content.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_47.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists#gambling",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "hagezi-gambling-mini",
+  "name": "HaGeZi's Gambling Blocklist (mini)",
+  "description": "Blocks gambling, betting and casino websites. Used by Parental Control → Gambling.",
+  "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/gambling.mini.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "HaGeZi"
+ },
+ {
+  "id": "agh-73",
+  "name": "HaGeZi's Huawei Tracker Blocklist",
+  "description": "Blocks Huawei native trackers built into devices, services, and operating systems that track your activity.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_73.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-72",
+  "name": "HaGeZi's LG webOS Tracker Blocklist",
+  "description": "Blocks LG webOS native trackers built into devices, services, and operating systems that track your activity.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_72.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "hagezi-nsfw",
+  "name": "HaGeZi's NSFW Blocklist",
+  "description": "Blocks adult and pornographic websites. Used by Parental Control → Adult content.",
+  "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/nsfw.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "HaGeZi"
+ },
+ {
+  "id": "agh-66",
+  "name": "HaGeZi's OPPO & Realme Tracker Blocklist",
+  "description": "Blocks OPPO & Realme native broadband trackers that track your activity.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_66.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-61",
+  "name": "HaGeZi's Samsung Tracker Blocklist",
+  "description": "Blocks Samsung native broadband trackers that track your activity.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_61.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-65",
+  "name": "HaGeZi's Vivo Tracker Blocklist",
+  "description": "Blocks Vivo native broadband trackers that track your activity.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_65.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-63",
+  "name": "HaGeZi's Windows/Office Tracker Blocklist",
+  "description": "Blocks Windows/Office native broadband trackers that track your activity.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_63.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-60",
+  "name": "HaGeZi's Xiaomi Tracker Blocklist",
+  "description": "Blocks Xiaomi native broadband trackers that track your activity.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_60.txt",
+  "homepage": "https://github.com/hagezi/dns-blocklists",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-37",
+  "name": "No Google",
+  "description": "Completely blocks all Google-related domains (including YouTube).",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_37.txt",
+  "homepage": "https://github.com/nickspaargaren/no-google",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-7",
+  "name": "Perflyst and Dandelion Sprout's Smart-TV Blocklist",
+  "description": "List for preventing smart TVs from sending metadata to the vendor, and for blocking ads in apps and movie services",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_7.txt",
+  "homepage": "https://github.com/Perflyst/PiHoleBlocklist",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-57",
+  "name": "ShadowWhisperer's Dating List",
+  "description": "Blocks dating websites.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_57.txt",
+  "homepage": "https://github.com/ShadowWhisperer/BlockLists",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-62",
+  "name": "Ukrainian Security Filter",
+  "description": "Filters malicious web resources (phishing, online fraud, malware, etc.) targeting Ukrainian citizens",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_62.txt",
+  "homepage": "https://github.com/braveinnovators/ukrainian-security-filter",
+  "category": "other",
+  "languages": [],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-29",
+  "name": "CHN: AdRules DNS List",
+  "description": "List for blocking ads in the Chinese region",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_29.txt",
+  "homepage": "https://github.com/Cats-Team/AdRules",
+  "category": "regional",
+  "languages": [
+   "zh"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-21",
+  "name": "CHN: anti-AD",
+  "description": "List for blocking ads in the Chinese region. Aims at privacy protection.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_21.txt",
+  "homepage": "https://anti-ad.net/",
+  "category": "regional",
+  "languages": [
+   "zh"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-35",
+  "name": "HUN: Hufilter",
+  "description": "The Hungarian Adblock List.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_35.txt",
+  "homepage": "https://github.com/hufilter/hufilter",
+  "category": "regional",
+  "languages": [
+   "hu"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-22",
+  "name": "IDN: ABPindo",
+  "description": "Filter complementary to EasyList for blocking ads on Indonesian and Malaysian websites",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_22.txt",
+  "homepage": "https://github.com/ABPindo/indonesianadblockrules",
+  "category": "regional",
+  "languages": [
+   "id"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-19",
+  "name": "IRN: PersianBlocker list",
+  "description": "Optimal and extensive list for blocking ads and trackers on Persian language sites",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_19.txt",
+  "homepage": "https://github.com/PersianBlocker/PersianBlocker",
+  "category": "regional",
+  "languages": [
+   "ir"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-43",
+  "name": "ISR: EasyList Hebrew",
+  "description": "List for blocking ads in Hebrew.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_43.txt",
+  "homepage": "https://github.com/easylist/EasyListHebrew",
+  "category": "regional",
+  "languages": [
+   "he"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-25",
+  "name": "KOR: filterslists-KO",
+  "description": "A DNS version of filterslist-KO, a filter for Korean-language websites.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_25.txt",
+  "homepage": "https://github.com/FilteringDev/filterslists-KO",
+  "category": "regional",
+  "languages": [
+   "ko"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-15",
+  "name": "KOR: YousList",
+  "description": "List for blocking ads mainly on Korean websites",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_15.txt",
+  "homepage": "https://github.com/yous/YousList",
+  "category": "regional",
+  "languages": [
+   "ko"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-36",
+  "name": "LIT: EasyList Lithuania",
+  "description": "This is a (currently pretty small and not much tested) version of EasyList Lithuania designed for use with domains-based tools.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_36.txt",
+  "homepage": "https://github.com/EasyList-Lithuania/easylist_lithuania",
+  "category": "regional",
+  "languages": [
+   "lt"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-20",
+  "name": "MKD: Macedonian Pi-hole Blocklist",
+  "description": "List for blocking ads on Macedonian websites",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_20.txt",
+  "homepage": "https://github.com/cchevy/macedonian-pi-hole-blocklist",
+  "category": "regional",
+  "languages": [
+   "mk"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-13",
+  "name": "NOR: Dandelion Sprouts nordiske filtre",
+  "description": "Dandelion Sprout's Nordic Filters (DNS filtering in AdGuard Home, AdGuard for Android, and AdGuard for Windows)",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_13.txt",
+  "homepage": "https://github.com/DandelionSprout/adfilt",
+  "category": "regional",
+  "languages": [
+   "no"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-41",
+  "name": "POL: CERT Polska List of malicious domains",
+  "description": "CERT Polska deals with incidents and threats originating or aiming at systems in the .pl domain or connected to NASK's or other Polish Internet provider's network.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_41.txt",
+  "homepage": "https://cert.pl/posts/2020/03/ostrzezenia_phishing/",
+  "category": "regional",
+  "languages": [
+   "pl"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-14",
+  "name": "POL: Polish filters for Pi-hole",
+  "description": "Polish filters for Pi-hole.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_14.txt",
+  "homepage": "https://www.certyficate.it/",
+  "category": "regional",
+  "languages": [
+   "pl"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-17",
+  "name": "SWE: Frellwit's Swedish Hosts File",
+  "description": "List for blocking ads, tracking, scams & malware mainly on Swedish websites",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_17.txt",
+  "homepage": "https://github.com/lassekongo83/Frellwits-filter-lists/",
+  "category": "regional",
+  "languages": [
+   "sv"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-26",
+  "name": "TUR: turk-adlist",
+  "description": "List for blocking ads and annoying elements on Turkish websites",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_26.txt",
+  "homepage": "https://github.com/bkrucarci/turk-adlist",
+  "category": "regional",
+  "languages": [
+   "tr"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-40",
+  "name": "TUR: Turkish Ad Hosts",
+  "description": "Necessary hosts file to block tracking and possibly advertising networks in commonly used mobile apps (and possibly web pages) in Turkey.",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_40.txt",
+  "homepage": "https://github.com/symbuzzer/Turkish-Ad-Hosts",
+  "category": "regional",
+  "languages": [
+   "tr"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ },
+ {
+  "id": "agh-16",
+  "name": "VNM: ABPVN List",
+  "description": "List for blocking ads on Vietnamese websites",
+  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_16.txt",
+  "homepage": "http://abpvn.com/",
+  "category": "regional",
+  "languages": [
+   "vn"
+  ],
+  "problematic": false,
+  "source": "AdGuard HostlistsRegistry"
+ }
+]

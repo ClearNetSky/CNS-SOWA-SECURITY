@@ -2,189 +2,203 @@ package filtering
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/config"
 )
 
-// SafeSearch enforces safe search on search engines
-type SafeSearch struct {
-	cfg      *config.Config
-	rewrites map[string]string
+// Safe search is enforced the way the search engines document it for
+// networks: their host names are answered with a CNAME to a special
+// "safe" host that always serves filtered results.
+
+// Safe search engines
+const (
+	EngineGoogle     = "google"
+	EngineBing       = "bing"
+	EngineYandex     = "yandex"
+	EngineDuckDuckGo = "duckduckgo"
+	EngineYouTube    = "youtube"
+	EngineEcosia     = "ecosia"
+	EngineBrave      = "brave"
+	EnginePixabay    = "pixabay"
+)
+
+// SafeSearchEngines lists the supported engines in display order
+var SafeSearchEngines = []string{
+	EngineGoogle, EngineBing, EngineYandex, EngineDuckDuckGo,
+	EngineYouTube, EngineEcosia, EngineBrave, EnginePixabay,
 }
 
-// SafeSearchDomainMap maps search engine domains to their safe search equivalents
-// Uses CNAME-like rewriting to force safe search
-var safeSearchRewrites = map[string]map[string]string{
-	"google": {
-		"www.google.com":    "forcesafesearch.google.com",
-		"www.google.co.uk":  "forcesafesearch.google.com",
-		"www.google.de":     "forcesafesearch.google.com",
-		"www.google.fr":     "forcesafesearch.google.com",
-		"www.google.es":     "forcesafesearch.google.com",
-		"www.google.it":     "forcesafesearch.google.com",
-		"www.google.ru":     "forcesafesearch.google.com",
-		"www.google.com.br": "forcesafesearch.google.com",
-		"www.google.ca":     "forcesafesearch.google.com",
-		"www.google.com.au": "forcesafesearch.google.com",
-		"www.google.co.in":  "forcesafesearch.google.com",
-		"www.google.co.jp":  "forcesafesearch.google.com",
-		"www.google.pl":     "forcesafesearch.google.com",
-		"www.google.nl":     "forcesafesearch.google.com",
-		"www.google.com.tr": "forcesafesearch.google.com",
-		"www.google.com.mx": "forcesafesearch.google.com",
-		"www.google.co.kr":  "forcesafesearch.google.com",
-		"www.google.com.ar": "forcesafesearch.google.com",
-		"www.google.com.ua": "forcesafesearch.google.com",
-		"www.google.co.za":  "forcesafesearch.google.com",
-		"www.google.com.eg": "forcesafesearch.google.com",
-		"www.google.co.th":  "forcesafesearch.google.com",
-		"www.google.com.pk": "forcesafesearch.google.com",
-		"www.google.com.sa": "forcesafesearch.google.com",
-		"www.google.at":     "forcesafesearch.google.com",
-		"www.google.be":     "forcesafesearch.google.com",
-		"www.google.ch":     "forcesafesearch.google.com",
-		"www.google.cl":     "forcesafesearch.google.com",
-		"www.google.co.id":  "forcesafesearch.google.com",
-		"www.google.co.il":  "forcesafesearch.google.com",
-		"www.google.co.nz":  "forcesafesearch.google.com",
-		"www.google.com.co": "forcesafesearch.google.com",
-		"www.google.com.hk": "forcesafesearch.google.com",
-		"www.google.com.pe": "forcesafesearch.google.com",
-		"www.google.com.ph": "forcesafesearch.google.com",
-		"www.google.com.sg": "forcesafesearch.google.com",
-		"www.google.com.tw": "forcesafesearch.google.com",
-		"www.google.com.vn": "forcesafesearch.google.com",
-		"www.google.cz":     "forcesafesearch.google.com",
-		"www.google.dk":     "forcesafesearch.google.com",
-		"www.google.fi":     "forcesafesearch.google.com",
-		"www.google.gr":     "forcesafesearch.google.com",
-		"www.google.hu":     "forcesafesearch.google.com",
-		"www.google.ie":     "forcesafesearch.google.com",
-		"www.google.no":     "forcesafesearch.google.com",
-		"www.google.pt":     "forcesafesearch.google.com",
-		"www.google.ro":     "forcesafesearch.google.com",
-		"www.google.se":     "forcesafesearch.google.com",
-		"www.google.sk":     "forcesafesearch.google.com",
-		"www.google.com.ng": "forcesafesearch.google.com",
-		"www.google.com.bd": "forcesafesearch.google.com",
-		"www.google.com.kz": "forcesafesearch.google.com",
-		"www.google.kz":     "forcesafesearch.google.com",
-		"www.google.com.by": "forcesafesearch.google.com",
-		"www.google.by":     "forcesafesearch.google.com",
-		"www.google.com.uz": "forcesafesearch.google.com",
-		"www.google.uz":     "forcesafesearch.google.com",
-	},
-	"bing": {
-		"www.bing.com": "strict.bing.com",
-	},
-	"yandex": {
-		"yandex.ru":  "familysearch.yandex.ru",
-		"yandex.com": "familysearch.yandex.com",
-		"yandex.ua":  "familysearch.yandex.ua",
-		"yandex.by":  "familysearch.yandex.by",
-		"yandex.kz":  "familysearch.yandex.kz",
-		"yandex.uz":  "familysearch.yandex.uz",
-	},
-	"yahoo": {
-		"search.yahoo.com":   "safe.search.yahoo.com",
-		"search.yahoo.co.jp": "safe.search.yahoo.com",
-		"search.yahoo.co.uk": "safe.search.yahoo.com",
-	},
-	"duckduckgo": {
-		"duckduckgo.com":     "safe.duckduckgo.com",
-		"www.duckduckgo.com": "safe.duckduckgo.com",
-	},
-	"youtube": {
-		"www.youtube.com":          "restrictmoderate.youtube.com",
-		"m.youtube.com":            "restrictmoderate.youtube.com",
-		"youtubei.googleapis.com":  "restrictmoderate.youtube.com",
-		"youtube.googleapis.com":   "restrictmoderate.youtube.com",
-		"www.youtube-nocookie.com": "restrictmoderate.youtube.com",
-	},
-	"ecosia": {
-		"www.ecosia.org": "www.ecosia.org", // Ecosia handles via header
-	},
-	"startpage": {
-		"www.startpage.com": "www.startpage.com", // StartPage handles via header
-	},
-	"brave": {
-		"search.brave.com": "safesearch.brave.com",
-	},
+const (
+	googleSafe      = "forcesafesearch.google.com"
+	bingSafe        = "strict.bing.com"
+	yandexSafe      = "familysearch.yandex.ru"
+	duckSafe        = "safe.duckduckgo.com"
+	youtubeModerate = "restrictmoderate.youtube.com"
+	youtubeStrict   = "restrict.youtube.com"
+	ecosiaSafe      = "strict-safe-search.ecosia.org"
+	braveSafe       = "safesearch.brave.com"
+	pixabaySafe     = "safesearch.pixabay.com"
+)
+
+// googleDomains are Google's country domains (google.com/supported_domains)
+var googleDomains = strings.Fields(`
+google.com google.ad google.ae google.com.af google.com.ag google.al google.am
+google.co.ao google.com.ar google.as google.at google.com.au google.az google.ba
+google.com.bd google.be google.bf google.bg google.com.bh google.bi google.bj
+google.com.bn google.com.bo google.com.br google.bs google.bt google.co.bw
+google.by google.com.bz google.ca google.cd google.cf google.cg google.ch
+google.ci google.co.ck google.cl google.cm google.cn google.com.co google.co.cr
+google.com.cu google.cv google.com.cy google.cz google.de google.dj google.dk
+google.dm google.com.do google.dz google.com.ec google.ee google.com.eg
+google.es google.com.et google.fi google.com.fj google.fm google.fr google.ga
+google.ge google.gg google.com.gh google.com.gi google.gl google.gm google.gr
+google.com.gt google.gy google.com.hk google.hn google.hr google.ht google.hu
+google.co.id google.ie google.co.il google.im google.co.in google.iq google.is
+google.it google.je google.com.jm google.jo google.co.jp google.co.ke
+google.com.kh google.ki google.kg google.co.kr google.com.kw google.kz
+google.la google.com.lb google.li google.lk google.co.ls google.lt google.lu
+google.lv google.com.ly google.co.ma google.md google.me google.mg google.mk
+google.ml google.com.mm google.mn google.com.mt google.mu google.mv google.mw
+google.com.mx google.com.my google.co.mz google.com.na google.com.ng
+google.com.ni google.ne google.nl google.no google.com.np google.nr google.nu
+google.co.nz google.com.om google.com.pa google.com.pe google.com.pg
+google.com.ph google.com.pk google.pl google.pn google.com.pr google.ps
+google.pt google.com.py google.com.qa google.ro google.ru google.rw
+google.com.sa google.com.sb google.sc google.se google.com.sg google.sh
+google.si google.sk google.com.sl google.sn google.so google.sm google.sr
+google.st google.com.sv google.td google.tg google.co.th google.com.tj
+google.tl google.tm google.tn google.to google.com.tr google.tt google.com.tw
+google.co.tz google.com.ua google.co.ug google.co.uk google.com.uy google.co.uz
+google.com.vc google.co.ve google.co.vi google.com.vn google.vu google.ws
+google.rs google.co.za google.co.zm google.co.zw google.cat
+`)
+
+var yandexDomains = strings.Fields(`
+yandex.ru yandex.com yandex.by yandex.kz yandex.uz yandex.ua yandex.com.tr
+yandex.az yandex.com.am yandex.com.ge yandex.co.il yandex.kg yandex.lt
+yandex.lv yandex.md yandex.tj yandex.tm yandex.ee yandex.fr ya.ru
+`)
+
+// safeSearchHosts returns the host → safe host table of one engine
+func safeSearchHosts(engine string, strict bool) map[string]string {
+	m := make(map[string]string)
+	switch engine {
+	case EngineGoogle:
+		for _, d := range googleDomains {
+			m[d] = googleSafe
+			m["www."+d] = googleSafe
+		}
+	case EngineBing:
+		m["www.bing.com"] = bingSafe
+	case EngineYandex:
+		for _, d := range yandexDomains {
+			m[d] = yandexSafe
+			m["www."+d] = yandexSafe
+		}
+	case EngineDuckDuckGo:
+		for _, d := range []string{"duckduckgo.com", "www.duckduckgo.com", "start.duckduckgo.com"} {
+			m[d] = duckSafe
+		}
+	case EngineYouTube:
+		target := youtubeModerate
+		if strict {
+			target = youtubeStrict
+		}
+		for _, d := range []string{"www.youtube.com", "m.youtube.com", "youtubei.googleapis.com",
+			"youtube.googleapis.com", "www.youtube-nocookie.com"} {
+			m[d] = target
+		}
+	case EngineEcosia:
+		m["www.ecosia.org"] = ecosiaSafe
+	case EngineBrave:
+		m["search.brave.com"] = braveSafe
+	case EnginePixabay:
+		m["pixabay.com"] = pixabaySafe
+		m["www.pixabay.com"] = pixabaySafe
+	}
+	return m
 }
 
-// NewSafeSearch creates a new SafeSearch handler
-func NewSafeSearch(cfg *config.Config) *SafeSearch {
-	ss := &SafeSearch{
-		cfg:      cfg,
-		rewrites: make(map[string]string),
-	}
-	ss.buildRewriteMap()
-	return ss
+// SafeSearchTable maps search engine host names to their safe hosts.
+// Tables are immutable and shared between profiles with equal settings.
+type SafeSearchTable struct {
+	hosts map[string]string
 }
 
-// buildRewriteMap builds the active rewrite map based on config
-func (ss *SafeSearch) buildRewriteMap() {
-	ss.rewrites = make(map[string]string)
-
-	ssCfg := ss.cfg.Filtering.SafeSearch
-	if !ssCfg.Enabled {
-		return
+// Lookup returns the safe host for domain
+func (t *SafeSearchTable) Lookup(domain string) (string, bool) {
+	if t == nil {
+		return "", false
 	}
+	s, ok := t.hosts[domain]
+	return s, ok
+}
 
-	enabledEngines := map[string]bool{
-		"google":     ssCfg.Google,
-		"bing":       ssCfg.Bing,
-		"yahoo":      ssCfg.Yahoo,
-		"yandex":     ssCfg.Yandex,
-		"duckduckgo": ssCfg.DuckDuckGo,
-		"youtube":    ssCfg.YouTube,
-		"ecosia":     ssCfg.Ecosia,
-		"startpage":  ssCfg.StartPage,
-		"brave":      ssCfg.Brave,
+// Len returns the number of rewritten host names
+func (t *SafeSearchTable) Len() int {
+	if t == nil {
+		return 0
 	}
+	return len(t.hosts)
+}
 
-	for engine, mappings := range safeSearchRewrites {
-		if enabledEngines[engine] {
-			for domain, safeDomain := range mappings {
-				ss.rewrites[domain] = safeDomain
+var (
+	ssCacheMu sync.Mutex
+	ssCache   = map[uint16]*SafeSearchTable{}
+)
+
+// safeSearchTable returns the (cached) table for a set of engines. strict
+// selects the strict YouTube restriction level used by parental control.
+func safeSearchTable(engines map[string]bool, strict bool) *SafeSearchTable {
+	var key uint16
+	for i, e := range SafeSearchEngines {
+		if engines[e] {
+			key |= 1 << i
+		}
+	}
+	if key == 0 {
+		return nil
+	}
+	if strict {
+		key |= 1 << 15
+	}
+	ssCacheMu.Lock()
+	defer ssCacheMu.Unlock()
+	if t, ok := ssCache[key]; ok {
+		return t
+	}
+	t := &SafeSearchTable{hosts: make(map[string]string)}
+	for _, e := range SafeSearchEngines {
+		if engines[e] {
+			for k, v := range safeSearchHosts(e, strict) {
+				t.hosts[k] = v
 			}
 		}
 	}
+	ssCache[key] = t
+	return t
 }
 
-// Check checks if a domain requires safe search rewriting
-func (ss *SafeSearch) Check(domain string) Result {
-	if !ss.cfg.Filtering.SafeSearch.Enabled {
-		return Result{IsBlocked: false}
+// enginesFromConfig returns the engines selected in the settings
+func enginesFromConfig(c config.SafeSearchConfig) map[string]bool {
+	return map[string]bool{
+		EngineGoogle:     c.Google,
+		EngineBing:       c.Bing,
+		EngineYandex:     c.Yandex,
+		EngineDuckDuckGo: c.DuckDuckGo,
+		EngineYouTube:    c.YouTube,
+		EngineEcosia:     c.Ecosia,
+		EngineBrave:      c.Brave,
+		EnginePixabay:    c.Pixabay,
 	}
-
-	domain = strings.ToLower(domain)
-
-	if safeDomain, ok := ss.rewrites[domain]; ok {
-		if safeDomain != domain {
-			return Result{
-				IsBlocked: true,
-				Reason:    "safesearch",
-				Rule:      domain + " -> " + safeDomain,
-				ListName:  "Safe Search",
-			}
-		}
-	}
-
-	return Result{IsBlocked: false}
 }
 
-// GetRewrite returns the safe search CNAME for a domain, if any
-func (ss *SafeSearch) GetRewrite(domain string) (string, bool) {
-	domain = strings.ToLower(domain)
-	safeDomain, ok := ss.rewrites[domain]
-	if ok && safeDomain != domain {
-		return safeDomain, true
+// allEngines enables every engine (parental control "force safe search")
+func allEngines() map[string]bool {
+	m := make(map[string]bool, len(SafeSearchEngines))
+	for _, e := range SafeSearchEngines {
+		m[e] = true
 	}
-	return "", false
-}
-
-// Refresh rebuilds the rewrite map (e.g., after config change)
-func (ss *SafeSearch) Refresh() {
-	ss.buildRewriteMap()
+	return m
 }

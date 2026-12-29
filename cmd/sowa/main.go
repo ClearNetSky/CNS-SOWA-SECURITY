@@ -1,297 +1,268 @@
+// Command sowa-security is a DNS server that protects a whole network from
+// advertising, tracking, malware and unwanted content.
 package main
 
 import (
-	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
-	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/api"
-	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/auth"
+	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/app"
 	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/config"
-	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/dhcp"
-	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/dnsserver"
-	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/filtering"
-	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/stats"
+	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/logbuf"
+	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/service"
 	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/version"
 )
 
-const (
-	appName      = "S.O.W.A Security"
-	bannerFormat = `
-╔══════════════════════════════════════════════════════════════╗
-║                                                              ║
-║     ███████╗ ██████╗ ██╗    ██╗ █████╗                       ║
-║     ██╔════╝██╔═══██╗██║    ██║██╔══██╗                      ║
-║     ███████╗██║   ██║██║ █╗ ██║███████║                      ║
-║     ╚════██║██║   ██║██║███╗██║██╔══██║                      ║
-║     ███████║╚██████╔╝╚███╔███╔╝██║  ██║                      ║
-║     ╚══════╝ ╚═════╝  ╚══╝╚══╝ ╚═╝  ╚═╝                      ║
-║                                                              ║
-║         S.O.W.A Security Software v%-8s                  ║
-║         DNS Protection & Filtering                           ║
-║         by C.N.S (Clear Net Sky)                             ║
-║                                                              ║
-║         https://github.com/ClearNetSky/CNS-SOWA-SECURITY     ║
-║                                                              ║
-╚══════════════════════════════════════════════════════════════╝
-`
-)
+const banner = `
+   ███████╗ ██████╗ ██╗    ██╗ █████╗
+   ██╔════╝██╔═══██╗██║    ██║██╔══██╗
+   ███████╗██║   ██║██║ █╗ ██║███████║
+   ╚════██║██║   ██║██║███╗██║██╔══██║
+   ███████║╚██████╔╝╚███╔███╔╝██║  ██║
+   ╚══════╝ ╚═════╝  ╚══╝╚══╝ ╚═╝  ╚═╝
 
-var appVersion = version.Version
-var banner = fmt.Sprintf(bannerFormat, appVersion)
+   S.O.W.A Security v%s — DNS protection & filtering
+   by C.N.S (Clear Net Sky) · https://github.com/ClearNetSky/CNS-SOWA-SECURITY
+
+`
+
+const usage = `Usage:
+  %[1]s [options]              run the server
+  %[1]s [options] service ...  install, uninstall, start, stop, restart or status
+                               (keeps the server running after a reboot)
+
+Options:
+`
+
+const noLog = "none" // value of --log
 
 func main() {
-	// Parse command-line flags
+	if err := run(os.Args[1:]); err != nil {
+		if !errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+		}
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	initConsole()
 	var (
-		dataDir    string
-		webDir     string
-		configFile string
-		dnsPort    int
-		webPort    int
-		bindHost   string
-		showHelp   bool
-		showVer    bool
+		o             app.Options
+		logFile       string
+		noBrowser     bool
+		showVersion   bool
+		resetPassword bool
 	)
-
-	flag.StringVar(&dataDir, "data", "./data", "Data directory for configs, lists, and stats")
-	flag.StringVar(&webDir, "web", "./web", "Web UI directory")
-	flag.StringVar(&configFile, "config", "", "Config file path (defaults to data/config/config.json)")
-	flag.IntVar(&dnsPort, "dns-port", 0, "DNS server port (overrides config)")
-	flag.IntVar(&webPort, "web-port", 0, "Web interface port (overrides config)")
-	flag.StringVar(&bindHost, "host", "", "Bind host (overrides config)")
-	flag.BoolVar(&showHelp, "help", false, "Show help")
-	flag.BoolVar(&showVer, "version", false, "Show version")
-	flag.Parse()
-
-	if showHelp {
-		fmt.Print(banner)
-		flag.Usage()
-		return
+	name := filepath.Base(os.Args[0])
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.StringVar(&o.DataDir, "data", "data", "data `directory`; all relative paths start at the program's own directory")
+	fs.StringVar(&o.ConfigFile, "config", "", "configuration `file` (default <data>/config/config.json)")
+	fs.IntVar(&o.DNSPort, "dns-port", 0, "change the DNS `port` (saved to the configuration)")
+	fs.IntVar(&o.WebPort, "web-port", 0, "change the web interface `port` (saved to the configuration)")
+	fs.StringVar(&o.BindHost, "host", "", "change the listen `address` of DNS and web interface (saved to the configuration)")
+	fs.BoolVar(&o.Verbose, "verbose", false, "log every DNS query (saved to the configuration)")
+	fs.StringVar(&logFile, "log", "", "log `file` (default <data>/logs/sowa.log, \""+noLog+"\" disables it)")
+	fs.BoolVar(&noBrowser, "no-browser", false, "do not open the web interface on the first start")
+	fs.BoolVar(&resetPassword, "reset-password", false, "forget the administrator account; the web interface asks for a new one")
+	fs.StringVar(&o.WebDir, "web", "", "serve the web interface from this `directory` instead of the built-in one (development)")
+	fs.BoolVar(&showVersion, "version", false, "show the version")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), usage, name)
+		fs.PrintDefaults()
 	}
-
-	if showVer {
-		fmt.Printf("%s v%s\n", appName, appVersion)
-		return
-	}
-
-	// Print banner
-	fmt.Print(banner)
-
-	// Resolve paths
-	execPath, err := os.Executable()
-	if err != nil {
-		log.Fatalf("[Main] Failed to get executable path: %v", err)
-	}
-	execDir := filepath.Dir(execPath)
-
-	// If data dir is relative, make it relative to executable
-	if !filepath.IsAbs(dataDir) {
-		dataDir = filepath.Join(execDir, dataDir)
-	}
-	if !filepath.IsAbs(webDir) {
-		webDir = filepath.Join(execDir, webDir)
-	}
-
-	// Ensure directories exist
-	for _, dir := range []string{
-		dataDir,
-		filepath.Join(dataDir, "blacklist"),
-		filepath.Join(dataDir, "whitelist"),
-		filepath.Join(dataDir, "config"),
-	} {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			log.Fatalf("[Main] Failed to create directory %s: %v", dir, err)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
 		}
+		return flag.ErrHelp // already reported together with the usage
+	}
+	if showVersion {
+		fmt.Printf("S.O.W.A Security v%s (%s, %s/%s)\n", version.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		return nil
 	}
 
-	// Load configuration
-	if configFile == "" {
-		configFile = filepath.Join(dataDir, "config", "config.json")
-	}
-	config.SetConfigDir(filepath.Dir(configFile))
-
-	log.Printf("[Main] Loading config from %s", configFile)
-	cfg, err := config.Load(configFile)
+	exe, err := os.Executable()
 	if err != nil {
-		log.Fatalf("[Main] Failed to load config: %v", err)
+		return err
 	}
-
-	// Apply CLI overrides
-	if dnsPort > 0 {
-		cfg.DNS.Port = dnsPort
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
 	}
-	if webPort > 0 {
-		cfg.Web.Port = webPort
-	}
-	if bindHost != "" {
-		cfg.DNS.BindHost = bindHost
-		cfg.Web.BindHost = bindHost
-	}
-
-	// Initialize components
-	log.Println("[Main] Initializing S.O.W.A Security...")
-
-	// Stats collector
-	statsCollector := stats.NewCollector(dataDir)
-	statsCollector.Start()
-
-	// Filtering engine
-	filterEngine := filtering.New(cfg, dataDir)
-	if err := filterEngine.Start(); err != nil {
-		log.Printf("[Main] Warning: filtering engine error: %v", err)
-	}
-
-	// DNS server
-	dnsServer := dnsserver.New(cfg, filterEngine, statsCollector)
-	if err := dnsServer.Start(); err != nil {
-		log.Printf("[Main] ⚠ DNS server failed to start: %v", err)
-		if cfg.DNS.Port < 1024 {
-			log.Println("[Main] ⚠ Port", cfg.DNS.Port, "requires administrator/root privileges!")
-			log.Println("[Main] ⚠ On Windows: Right-click sowa-security.exe → Run as administrator")
-			log.Println("[Main] ⚠ Or use --dns-port 5353 for a non-privileged port")
-		}
-	} else {
-		// Self-test: verify DNS actually resolves
-		go func() {
-			time.Sleep(500 * time.Millisecond)
-			testDNS(cfg.DNS.Port)
-		}()
-	}
-
-	// DHCP server
-	dhcpServer := dhcp.New(cfg)
-	if cfg.DHCP.Enabled {
-		if err := dhcpServer.Start(); err != nil {
-			log.Printf("[Main] Warning: DHCP server failed to start: %v", err)
-		}
-	}
-
-	// Authentication manager
-	authManager := auth.New(cfg)
-	if !authManager.IsConfigured() {
-		log.Println("[Main] ⚠ Authentication is not configured! Visit the web UI to set up a password.")
-	}
-
-	// API/Web server
-	apiServer := api.New(cfg, dnsServer, filterEngine, dhcpServer, statsCollector, authManager, webDir)
-	if err := apiServer.Start(); err != nil {
-		log.Fatalf("[Main] Failed to start web server: %v", err)
-	}
-
-	// Detect local network IPs
-	localIPs := getLocalIPs()
-
-	// Wildcard bind addresses (0.0.0.0) are not clickable in a browser —
-	// show localhost instead
-	webHost := cfg.Web.BindHost
-	if webHost == "" || webHost == "0.0.0.0" || webHost == "::" {
-		webHost = "127.0.0.1"
-	}
-
-	log.Println("[Main] ════════════════════════════════════════════")
-	log.Printf("[Main]  S.O.W.A Security is running!")
-	log.Printf("[Main]  DNS Server:    %s:%d", cfg.DNS.BindHost, cfg.DNS.Port)
-	if cfg.DNS.DOHEnabled {
-		log.Printf("[Main]  DNS-over-HTTPS: %s:%d", cfg.DNS.BindHost, cfg.DNS.DOHPort)
-	}
-	if cfg.DNS.DOTEnabled {
-		log.Printf("[Main]  DNS-over-TLS:   %s:%d", cfg.DNS.BindHost, cfg.DNS.DOTPort)
-	}
-	log.Printf("[Main]  Web Interface: http://%s:%d", webHost, cfg.Web.Port)
-	log.Printf("[Main]  Data Dir:      %s", dataDir)
-	log.Println("[Main] ────────────────────────────────────────────")
-	log.Printf("[Main]  Access your dashboard from:")
-	log.Printf("[Main]    → http://127.0.0.1:%d (localhost)", cfg.Web.Port)
-	for _, ip := range localIPs {
-		log.Printf("[Main]    → http://%s:%d (network)", ip, cfg.Web.Port)
-	}
-	if len(localIPs) > 0 {
-		log.Println("[Main] ────────────────────────────────────────────")
-		log.Printf("[Main]  To use DNS filtering on this device:")
-		log.Printf("[Main]    Set DNS to 127.0.0.1 or %s", localIPs[0])
-		log.Printf("[Main]  To protect your whole network:")
-		log.Printf("[Main]    Set DNS in your router to %s", localIPs[0])
-	}
-	log.Println("[Main] ════════════════════════════════════════════")
-
-	// Wait for shutdown signal
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	<-sigChan
-
-	log.Println("[Main] Shutting down S.O.W.A Security...")
-
-	// Graceful shutdown
-	apiServer.Stop()
-	dnsServer.Stop()
-	dhcpServer.Stop()
-	filterEngine.Stop()
-	statsCollector.Stop()
-	cfg.Save()
-
-	log.Println("[Main] S.O.W.A Security stopped. Stay safe!")
-}
-
-// getLocalIPs returns all non-loopback IPv4 addresses of the machine
-func getLocalIPs() []string {
-	var ips []string
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return ips
-	}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+	for _, p := range []*string{&o.DataDir, &o.ConfigFile, &o.WebDir, &logFile} {
+		if *p == "" || *p == noLog {
 			continue
 		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
+		if !filepath.IsAbs(*p) {
+			*p = filepath.Join(filepath.Dir(exe), *p)
 		}
-		for _, addr := range addrs {
-			var ip net.IP
-			switch v := addr.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip == nil || ip.IsLoopback() {
-				continue
-			}
-			if ip.To4() != nil && !strings.HasPrefix(ip.String(), "169.254") {
-				ips = append(ips, ip.String())
+		*p = filepath.Clean(*p) // the same spelling for the service and for a program in a window
+	}
+
+	switch rest := fs.Args(); {
+	case len(rest) == 2 && rest[0] == "service":
+		return controlService(rest[1], exe, logFile, &o)
+	case len(rest) > 0:
+		fs.Usage()
+		return fmt.Errorf("unknown command: %s", strings.Join(rest, " "))
+	}
+	if resetPassword {
+		return resetAccount(&o)
+	}
+
+	background := serviceArgs(&o, logFile)
+	managed := service.Managed()
+	var console io.Writer = os.Stderr
+	if managed {
+		console = nil // services have no console
+	}
+	switch logFile {
+	case "":
+		logFile = filepath.Join(o.DataDir, "logs", "sowa.log")
+	case noLog:
+		logFile = ""
+	}
+	logs, err := logbuf.New(console, logFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: cannot write the log file: %v\n", err)
+	}
+	defer logs.Close()
+	log.SetOutput(logs)
+	o.Log = logs
+
+	if managed {
+		log.Printf("[Main] S.O.W.A Security v%s (service)", version.Version)
+		k := &app.Keeper{Options: o}
+		return service.Run(service.Runner{Start: k.Start, Stop: k.Stop})
+	}
+
+	fmt.Printf(banner, version.Version)
+	signals := make(chan os.Signal, 2)
+	if !service.Background() {
+		o.Install = service.InstallCommand(exe, args)
+		if runtime.GOOS == "windows" {
+			o.Handover = func() error {
+				if err := service.Handover(exe, background); err != nil {
+					return err
+				}
+				log.Printf("[Main] The service takes over, this window is not needed any more")
+				time.AfterFunc(time.Second, func() { signals <- os.Interrupt }) // the browser gets its answer first
+				return nil
 			}
 		}
 	}
-	return ips
+	a, err := app.Start(o)
+	if errors.Is(err, app.ErrRunning) {
+		// Somebody who starts the program once more wants to see it
+		url := app.RunningURL(o)
+		if !noBrowser && openBrowser(url) {
+			fmt.Printf("%v. Its web interface opens in the browser: %s\n", err, url)
+			return nil
+		}
+		return fmt.Errorf("%w. Its web interface: %s", err, url)
+	}
+	if err != nil {
+		return err
+	}
+	if a.NeedsSetup() && a.WebOpen() && !noBrowser {
+		openBrowser(a.URL())
+	}
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	<-signals
+	go func() {
+		<-signals // pressed twice: do not wait any longer
+		os.Exit(1)
+	}()
+	a.Stop()
+	return nil
 }
 
-// testDNS performs a quick self-test to verify DNS resolution works
-func testDNS(port int) {
-	r := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			d := net.Dialer{Timeout: 3 * time.Second}
-			return d.DialContext(ctx, "udp", fmt.Sprintf("127.0.0.1:%d", port))
-		},
+// serviceArgs returns the options the service is started with
+func serviceArgs(o *app.Options, logFile string) []string {
+	args := []string{"--data", o.DataDir, "--no-browser"}
+	if o.ConfigFile != "" {
+		args = append(args, "--config", o.ConfigFile)
 	}
+	if logFile != "" {
+		args = append(args, "--log", logFile)
+	}
+	return args
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	ips, err := r.LookupHost(ctx, "www.google.com")
+func controlService(command, exe, logFile string, o *app.Options) error {
+	args := serviceArgs(o, logFile) // before LoadConfig completes the options
+	inWindow := false
+	if command == "install" {
+		if err := service.Permitted(); err != nil {
+			return err // before the data directory is created with the wrong owner
+		}
+		// Report mistakes in the options now, a service cannot show them
+		if _, err := app.LoadConfig(o); err != nil {
+			return err
+		}
+		release, err := app.Claim(o)
+		if inWindow = errors.Is(err, app.ErrRunning); err == nil {
+			release()
+		}
+	}
+	msg, err := service.Control(command, exe, args)
 	if err != nil {
-		log.Printf("[Main] ⚠ DNS self-test FAILED: %v", err)
-		log.Println("[Main] ⚠ DNS resolution may not work. Check upstream servers and firewall.")
-	} else {
-		log.Printf("[Main] ✓ DNS self-test passed: www.google.com → %s", strings.Join(ips, ", "))
+		return err
 	}
+	fmt.Println(msg)
+	if inWindow {
+		fmt.Println("The program is still running in another window. Close that window, then the service takes over.")
+	}
+	return nil
+}
+
+func resetAccount(o *app.Options) error {
+	release, err := app.Claim(o)
+	if errors.Is(err, app.ErrRunning) {
+		// It would write the old account back with the next change
+		return fmt.Errorf("%w. Stop it first (a service with \"service stop\"), then use this command again", err)
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
+	cfg, err := app.LoadConfig(o)
+	if err != nil {
+		return err
+	}
+	if err := cfg.Update(func(c *config.Config) { c.Auth.Username, c.Auth.PasswordHash = "", "" }); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(filepath.Dir(o.ConfigFile), "sessions.json"))
+	fmt.Println("The administrator account was removed. Start S.O.W.A Security and open the web interface to create a new one.")
+	return nil
+}
+
+// openBrowser shows the web interface on desktop systems
+func openBrowser(url string) bool {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	case "darwin":
+		cmd = exec.Command("open", url)
+	default:
+		return false // usually a server without a desktop
+	}
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	go func() { _ = cmd.Wait() }()
+	return true
 }

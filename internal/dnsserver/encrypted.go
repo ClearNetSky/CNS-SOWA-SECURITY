@@ -1,347 +1,313 @@
 package dnsserver
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/config"
+	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/netutil"
 	"github.com/miekg/dns"
 )
 
-// DoHServer handles DNS-over-HTTPS incoming queries
-type DoHServer struct {
-	server   *Server
-	httpSrv  *http.Server
-	certFile string
-	keyFile  string
-	addr     string
+// clientIDFromSNI extracts "kid" from "kid.dns.example.com" when the
+// certificate covers "*.dns.example.com"
+func clientIDFromSNI(sni string, certNames []string) string {
+	sni = strings.ToLower(strings.TrimSuffix(sni, "."))
+	for _, n := range certNames {
+		if !strings.HasPrefix(n, "*.") {
+			continue
+		}
+		if id, ok := strings.CutSuffix(sni, strings.ToLower(n[1:])); ok && config.IsValidClientID(id) {
+			return id
+		}
+	}
+	return ""
 }
 
-// DoTServer handles DNS-over-TLS incoming queries
-type DoTServer struct {
-	server   *Server
-	listener net.Listener
-	certFile string
-	keyFile  string
-	addr     string
-	running  bool
-}
+// ---------------------------------------------------------------------
+// DNS-over-HTTPS
+// ---------------------------------------------------------------------
 
-// StartDoH starts the DNS-over-HTTPS server
-func (s *Server) StartDoH() error {
-	if !s.cfg.DNS.DOHEnabled {
-		return nil
+func (s *Server) startDoH(snap *config.Config) error {
+	keys, err := netutil.LoadKeyPair(snap.DNS.DOHCert, snap.DNS.DOHKey)
+	if err != nil {
+		return err
 	}
-
-	if s.cfg.DNS.DOHCert == "" || s.cfg.DNS.DOHKey == "" {
-		return fmt.Errorf("DoH requires TLS certificate and key")
+	addr := net.JoinHostPort(snap.DNS.BindHost, fmt.Sprint(snap.DNS.DOHPort))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return netutil.ExplainBindError(err)
 	}
-
-	addr := fmt.Sprintf("%s:%d", s.cfg.DNS.BindHost, s.cfg.DNS.DOHPort)
-
 	mux := http.NewServeMux()
-	doh := &DoHServer{
-		server:   s,
-		certFile: s.cfg.DNS.DOHCert,
-		keyFile:  s.cfg.DNS.DOHKey,
-		addr:     addr,
-	}
-
-	mux.HandleFunc("/dns-query", doh.handleDoHQuery)
+	h := func(w http.ResponseWriter, r *http.Request) { s.serveDoH(w, r, keys.Names()) }
+	mux.HandleFunc("/dns-query", h)
+	mux.HandleFunc("/dns-query/", h)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte("S.O.W.A Security - DNS-over-HTTPS Server"))
+		http.Error(w, "S.O.W.A Security DNS-over-HTTPS endpoint: /dns-query", http.StatusNotFound)
 	})
-
-	doh.httpSrv = &http.Server{
-		Addr:    addr,
-		Handler: mux,
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		TLSConfig:         &tls.Config{GetCertificate: keys.GetCertificate, MinVersion: tls.VersionTLS12},
+		ErrorLog:          log.New(io.Discard, "", 0),
 	}
-
-	s.dohServer = doh
-
 	go func() {
-		log.Printf("[DNS] Starting DNS-over-HTTPS server on %s", addr)
-		if err := doh.httpSrv.ListenAndServeTLS(doh.certFile, doh.keyFile); err != nil && err != http.ErrServerClosed {
-			log.Printf("[DNS] DoH server error: %v", err)
+		if err := srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[DNS] DNS-over-HTTPS server stopped: %v", err)
 		}
 	}()
-
+	s.doh = srv
+	log.Printf("[DNS] DNS-over-HTTPS on https://%s/dns-query", addr)
 	return nil
 }
 
-// StartDoT starts the DNS-over-TLS server
-func (s *Server) StartDoT() error {
-	if !s.cfg.DNS.DOTEnabled {
-		return nil
+func (s *Server) serveDoH(w http.ResponseWriter, r *http.Request, certNames []string) {
+	clientID := ""
+	if rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/dns-query"), "/"); rest != "" {
+		clientID = strings.ToLower(rest)
+		if !config.IsValidClientID(clientID) {
+			http.Error(w, "invalid ClientID", http.StatusBadRequest)
+			return
+		}
+	}
+	if clientID == "" && r.TLS != nil {
+		clientID = clientIDFromSNI(r.TLS.ServerName, certNames)
 	}
 
-	if s.cfg.DNS.DOTCert == "" || s.cfg.DNS.DOTKey == "" {
-		return fmt.Errorf("DoT requires TLS certificate and key")
-	}
-
-	addr := fmt.Sprintf("%s:%d", s.cfg.DNS.BindHost, s.cfg.DNS.DOTPort)
-
-	cert, err := tls.LoadX509KeyPair(s.cfg.DNS.DOTCert, s.cfg.DNS.DOTKey)
-	if err != nil {
-		return fmt.Errorf("failed to load DoT certificates: %w", err)
-	}
-
-	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"dot"},
-	}
-
-	listener, err := tls.Listen("tcp", addr, tlsConfig)
-	if err != nil {
-		return fmt.Errorf("failed to start DoT listener: %w", err)
-	}
-
-	dot := &DoTServer{
-		server:   s,
-		listener: listener,
-		certFile: s.cfg.DNS.DOTCert,
-		keyFile:  s.cfg.DNS.DOTKey,
-		addr:     addr,
-		running:  true,
-	}
-
-	s.dotServer = dot
-
-	go func() {
-		log.Printf("[DNS] Starting DNS-over-TLS server on %s", addr)
-		dot.serve()
-	}()
-
-	return nil
-}
-
-// handleDoHQuery handles DNS-over-HTTPS requests (RFC 8484)
-func (doh *DoHServer) handleDoHQuery(w http.ResponseWriter, r *http.Request) {
-	var dnsMsg []byte
+	var raw []byte
 	var err error
-
 	switch r.Method {
-	case "GET":
-		// GET method: DNS query in ?dns= parameter (base64url encoded)
-		dnsParam := r.URL.Query().Get("dns")
-		if dnsParam == "" {
-			http.Error(w, "Missing dns parameter", http.StatusBadRequest)
+	case http.MethodGet:
+		param := r.URL.Query().Get("dns")
+		if param == "" {
+			http.Error(w, "missing dns parameter", http.StatusBadRequest)
 			return
 		}
-		dnsMsg, err = base64.RawURLEncoding.DecodeString(dnsParam)
+		raw, err = base64.RawURLEncoding.DecodeString(strings.TrimRight(param, "="))
 		if err != nil {
-			http.Error(w, "Invalid base64 encoding", http.StatusBadRequest)
+			http.Error(w, "invalid dns parameter", http.StatusBadRequest)
 			return
 		}
-
-	case "POST":
-		// POST method: DNS query in request body
-		contentType := r.Header.Get("Content-Type")
-		if !strings.Contains(contentType, "application/dns-message") {
+	case http.MethodPost:
+		if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/dns-message") {
 			http.Error(w, "Content-Type must be application/dns-message", http.StatusUnsupportedMediaType)
 			return
 		}
-		dnsMsg, err = io.ReadAll(io.LimitReader(r.Body, 65535))
-		if err != nil {
-			http.Error(w, "Failed to read request body", http.StatusBadRequest)
+		raw, err = io.ReadAll(io.LimitReader(r.Body, dns.MaxMsgSize+1))
+		if err != nil || len(raw) > dns.MaxMsgSize {
+			http.Error(w, "invalid request body", http.StatusBadRequest)
 			return
 		}
-
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// Parse DNS message
 	req := new(dns.Msg)
-	if err := req.Unpack(dnsMsg); err != nil {
-		http.Error(w, "Failed to parse DNS message", http.StatusBadRequest)
+	if err := req.Unpack(raw); err != nil {
+		http.Error(w, "malformed DNS message", http.StatusBadRequest)
 		return
 	}
-
-	// Create a response writer adapter for the DNS handler
-	respWriter := &dohResponseWriter{
-		remoteAddr: r.RemoteAddr,
-	}
-
-	// Handle the DNS query using the same handler as UDP/TCP
-	doh.server.handleDNS(respWriter, req)
-
-	// Get the response
-	respMsg := respWriter.getResponse()
-	if respMsg == nil {
-		http.Error(w, "Failed to generate response", http.StatusInternalServerError)
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	addr := addrOf(&net.TCPAddr{IP: net.ParseIP(host)})
+	resp := s.handle(r.Context(), req, "doh", addr, clientID)
+	if resp == nil {
+		http.Error(w, "no response", http.StatusInternalServerError)
 		return
 	}
-
-	respBytes, err := respMsg.Pack()
+	packed, err := resp.Pack()
 	if err != nil {
-		http.Error(w, "Failed to pack response", http.StatusInternalServerError)
+		http.Error(w, "cannot encode response", http.StatusInternalServerError)
 		return
 	}
-
 	w.Header().Set("Content-Type", "application/dns-message")
-	w.Header().Set("Cache-Control", "no-cache, no-store")
-	w.WriteHeader(http.StatusOK)
-	w.Write(respBytes)
+	w.Header().Set("Cache-Control", fmt.Sprintf("max-age=%d", minTTL(resp)))
+	w.Write(packed)
 }
 
-// serve accepts and handles DoT connections
-func (dot *DoTServer) serve() {
-	for dot.running {
-		conn, err := dot.listener.Accept()
-		if err != nil {
-			if dot.running {
-				log.Printf("[DNS] DoT accept error: %v", err)
-			}
-			continue
+func minTTL(m *dns.Msg) uint32 {
+	var ttl uint32
+	first := true
+	for _, rr := range m.Answer {
+		if first || rr.Header().Ttl < ttl {
+			ttl, first = rr.Header().Ttl, false
 		}
-		go dot.handleConnection(conn)
 	}
-}
-
-// handleConnection handles a single DoT connection
-func (dot *DoTServer) handleConnection(conn net.Conn) {
-	defer conn.Close()
-
-	for {
-		// Read DNS message (2-byte length prefix for TCP/TLS)
-		lenBuf := make([]byte, 2)
-		_, err := io.ReadFull(conn, lenBuf)
-		if err != nil {
-			return // Connection closed
-		}
-
-		msgLen := int(lenBuf[0])<<8 | int(lenBuf[1])
-		if msgLen < 12 || msgLen > 65535 {
-			return
-		}
-
-		msgBuf := make([]byte, msgLen)
-		_, err = io.ReadFull(conn, msgBuf)
-		if err != nil {
-			return
-		}
-
-		req := new(dns.Msg)
-		if err := req.Unpack(msgBuf); err != nil {
-			continue
-		}
-
-		// Handle the DNS query
-		respWriter := &dotResponseWriter{
-			conn:       conn,
-			remoteAddr: conn.RemoteAddr(),
-		}
-
-		dot.server.handleDNS(respWriter, req)
+	if first {
+		return 0
 	}
+	return ttl
 }
 
-// dohResponseWriter adapts HTTP responses to dns.ResponseWriter interface
-type dohResponseWriter struct {
-	remoteAddr string
-	response   *dns.Msg
+// ---------------------------------------------------------------------
+// DNS-over-TLS
+// ---------------------------------------------------------------------
+
+// dotPipeline is how many queries of one connection are answered at the same
+// time. Phones send everything through a single connection.
+const dotPipeline = 32
+
+type dotServer struct {
+	ln     net.Listener
+	keys   *netutil.KeyPair
+	srv    *Server
+	ctx    context.Context // cancelled by close
+	cancel context.CancelFunc
+
+	mu     sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed bool
+	wg     sync.WaitGroup
 }
 
-func (w *dohResponseWriter) LocalAddr() net.Addr {
-	return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 443}
-}
-
-func (w *dohResponseWriter) RemoteAddr() net.Addr {
-	host, portStr, _ := net.SplitHostPort(w.remoteAddr)
-	port := 0
-	fmt.Sscanf(portStr, "%d", &port)
-	return &net.TCPAddr{IP: net.ParseIP(host), Port: port}
-}
-
-func (w *dohResponseWriter) WriteMsg(msg *dns.Msg) error {
-	w.response = msg.Copy()
+func (s *Server) startDoT(snap *config.Config) error {
+	keys, err := netutil.LoadKeyPair(snap.DNS.DOTCert, snap.DNS.DOTKey)
+	if err != nil {
+		return err
+	}
+	addr := net.JoinHostPort(snap.DNS.BindHost, fmt.Sprint(snap.DNS.DOTPort))
+	tlsConf := &tls.Config{GetCertificate: keys.GetCertificate, MinVersion: tls.VersionTLS12, NextProtos: []string{"dot"}}
+	ln, err := tls.Listen("tcp", addr, tlsConf)
+	if err != nil {
+		return netutil.ExplainBindError(err)
+	}
+	d := &dotServer{ln: ln, keys: keys, srv: s, conns: map[net.Conn]struct{}{}}
+	d.ctx, d.cancel = context.WithCancel(context.Background())
+	d.wg.Add(1)
+	go d.serve()
+	s.dot = d
+	log.Printf("[DNS] DNS-over-TLS on %s", addr)
 	return nil
 }
 
-func (w *dohResponseWriter) Write(b []byte) (int, error) {
-	msg := new(dns.Msg)
-	if err := msg.Unpack(b); err != nil {
-		return 0, err
-	}
-	w.response = msg
-	return len(b), nil
-}
-
-func (w *dohResponseWriter) Close() error        { return nil }
-func (w *dohResponseWriter) TsigStatus() error   { return nil }
-func (w *dohResponseWriter) TsigTimersOnly(bool) {}
-func (w *dohResponseWriter) Hijack()             {}
-
-func (w *dohResponseWriter) getResponse() *dns.Msg {
-	return w.response
-}
-
-// dotResponseWriter adapts TLS connections to dns.ResponseWriter interface
-type dotResponseWriter struct {
-	conn       net.Conn
-	remoteAddr net.Addr
-}
-
-func (w *dotResponseWriter) LocalAddr() net.Addr {
-	return w.conn.LocalAddr()
-}
-
-func (w *dotResponseWriter) RemoteAddr() net.Addr {
-	return w.remoteAddr
-}
-
-func (w *dotResponseWriter) WriteMsg(msg *dns.Msg) error {
-	packed, err := msg.Pack()
-	if err != nil {
-		return err
-	}
-
-	// TCP/TLS uses 2-byte length prefix
-	lenBuf := []byte{byte(len(packed) >> 8), byte(len(packed))}
-	if _, err := w.conn.Write(lenBuf); err != nil {
-		return err
-	}
-	_, err = w.conn.Write(packed)
-	return err
-}
-
-func (w *dotResponseWriter) Write(b []byte) (int, error) {
-	lenBuf := []byte{byte(len(b) >> 8), byte(len(b))}
-	if _, err := w.conn.Write(lenBuf); err != nil {
-		return 0, err
-	}
-	return w.conn.Write(b)
-}
-
-func (w *dotResponseWriter) Close() error        { return w.conn.Close() }
-func (w *dotResponseWriter) TsigStatus() error   { return nil }
-func (w *dotResponseWriter) TsigTimersOnly(bool) {}
-func (w *dotResponseWriter) Hijack()             {}
-
-// StopDoH shuts down the DoH server
-func (s *Server) StopDoH() {
-	if s.dohServer != nil && s.dohServer.httpSrv != nil {
-		s.dohServer.httpSrv.Close()
-		log.Println("[DNS] DoH server stopped")
-	}
-}
-
-// StopDoT shuts down the DoT server
-func (s *Server) StopDoT() {
-	if s.dotServer != nil {
-		s.dotServer.running = false
-		if s.dotServer.listener != nil {
-			s.dotServer.listener.Close()
+func (d *dotServer) serve() {
+	defer d.wg.Done()
+	for {
+		conn, err := d.ln.Accept()
+		if err != nil {
+			d.mu.Lock()
+			closed := d.closed
+			d.mu.Unlock()
+			if closed {
+				return
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+			log.Printf("[DNS] DoT accept error: %v", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
-		log.Println("[DNS] DoT server stopped")
+		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			conn.Close()
+			return
+		}
+		d.conns[conn] = struct{}{}
+		d.mu.Unlock()
+		d.wg.Add(1)
+		go d.handle(conn)
 	}
+}
+
+func (d *dotServer) handle(conn net.Conn) {
+	defer d.wg.Done()
+	var working sync.WaitGroup // queries in progress
+	defer func() {
+		working.Wait()
+		conn.Close()
+		d.mu.Lock()
+		delete(d.conns, conn)
+		d.mu.Unlock()
+	}()
+
+	tc, ok := conn.(*tls.Conn)
+	if !ok {
+		return
+	}
+	_ = tc.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := tc.HandshakeContext(d.ctx); err != nil {
+		return
+	}
+	clientID := clientIDFromSNI(tc.ConnectionState().ServerName, d.keys.Names())
+	addr := addrOf(conn.RemoteAddr())
+
+	slots := make(chan struct{}, dotPipeline)
+	var writing sync.Mutex
+	answer := func(req *dns.Msg) {
+		resp := d.srv.handle(d.ctx, req, "dot", addr, clientID)
+		if resp == nil {
+			return
+		}
+		packed, err := resp.Pack()
+		if err != nil {
+			return
+		}
+		out := binary.BigEndian.AppendUint16(make([]byte, 0, 2+len(packed)), uint16(len(packed)))
+		out = append(out, packed...)
+		writing.Lock()
+		defer writing.Unlock()
+		_ = tc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if _, err := tc.Write(out); err != nil {
+			conn.Close() // ends the loop below as well
+		}
+	}
+
+	var lenBuf [2]byte
+	for {
+		// Idle connections are closed after two minutes
+		_ = tc.SetReadDeadline(time.Now().Add(2 * time.Minute))
+		if _, err := io.ReadFull(tc, lenBuf[:]); err != nil {
+			return
+		}
+		n := binary.BigEndian.Uint16(lenBuf[:])
+		if n < 12 {
+			return
+		}
+		buf := make([]byte, n)
+		_ = tc.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.ReadFull(tc, buf); err != nil {
+			return
+		}
+		req := new(dns.Msg)
+		if err := req.Unpack(buf); err != nil {
+			return
+		}
+		slots <- struct{}{}
+		working.Add(1)
+		go func() {
+			defer func() { <-slots; working.Done() }()
+			answer(req)
+		}()
+	}
+}
+
+func (d *dotServer) close() {
+	d.cancel()
+	d.mu.Lock()
+	d.closed = true
+	for c := range d.conns {
+		c.Close()
+	}
+	d.mu.Unlock()
+	d.ln.Close()
+	d.wg.Wait()
 }

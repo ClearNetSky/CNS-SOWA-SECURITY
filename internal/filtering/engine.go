@@ -1,1049 +1,510 @@
+// Package filtering decides what happens to every DNS query: DNS rewrites,
+// custom rules, allowlists, parental control, blocked services, safe search,
+// safe browsing and blocklists.
+//
+// The hot path is lock-free: all decisions are made against immutable state
+// that is rebuilt in the background and published with atomic pointers
+// whenever the configuration or a filter list changes.
 package filtering
 
 import (
-	"bufio"
 	"context"
-	"fmt"
-	"io"
-	"log"
 	"net"
-	"net/http"
-	"os"
-	"path/filepath"
-	"strconv"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/config"
 )
 
-// Result represents the result of a domain check
+// Action is the decision taken for a query
+type Action uint8
+
+const (
+	ActionPass       Action = iota // resolve normally
+	ActionAllow                    // explicitly allowed by a rule; resolve normally
+	ActionBlock                    // answer with the blocking response
+	ActionRewrite                  // answer with IPs / CNAME from a rewrite
+	ActionSafeSearch               // answer with a CNAME to the safe-search host
+)
+
+// Reasons reported in the query log
+const (
+	ReasonRewrite      = "rewrite"
+	ReasonCustomAllow  = "custom_allow"
+	ReasonCustomBlock  = "custom_block"
+	ReasonAllowlist    = "allowlist"
+	ReasonListAllow    = "list_allow" // "@@" exception inside a blocklist
+	ReasonBlocklist    = "blocklist"
+	ReasonService      = "service"
+	ReasonParental     = "parental"
+	ReasonSchedule     = "schedule"
+	ReasonSafeSearch   = "safesearch"
+	ReasonSafeBrowsing = "safebrowsing"
+	ReasonDevice       = "device" // the user turned off the internet for the device
+)
+
+// Result describes the filtering decision for a domain
 type Result struct {
-	IsBlocked bool   `json:"is_blocked"`
-	Reason    string `json:"reason"`    // "blocklist", "safesearch", "parental", "custom_rule", etc.
-	Rule      string `json:"rule"`      // The specific rule that matched
-	ListName  string `json:"list_name"` // Name of the blocklist
+	Action   Action   `json:"-"`
+	Reason   string   `json:"reason,omitempty"`
+	Rule     string   `json:"rule,omitempty"`
+	ListID   string   `json:"list_id,omitempty"`
+	ListName string   `json:"list_name,omitempty"`
+	Service  string   `json:"service,omitempty"`  // blocked service ID
+	Category string   `json:"category,omitempty"` // parental category ID
+	CNAME    string   `json:"cname,omitempty"`    // rewrite / safe-search target
+	IPs      []net.IP `json:"ips,omitempty"`      // rewrite answers
 }
 
-// Engine is the main filtering engine
+// Blocked reports whether the query must be blocked
+func (r Result) Blocked() bool { return r.Action == ActionBlock }
+
+// Offline reports whether the device has no internet at the moment. It can
+// still use the other devices in the home network.
+func (r Result) Offline() bool { return r.Reason == ReasonDevice || r.Reason == ReasonSchedule }
+
+// Filtered reports whether the answer is produced by the filter (blocked
+// or rewritten) instead of coming from upstream as is
+func (r Result) Filtered() bool { return r.Action >= ActionBlock }
+
+// ClientInfo supplies runtime information about network clients (DHCP)
+type ClientInfo interface {
+	MACForIP(ip net.IP) string
+	IPForMAC(mac string) net.IP
+	HostnameForIP(ip net.IP) string
+}
+
+// Engine is the filtering engine
 type Engine struct {
-	cfg          *config.Config
-	blockedMap   map[string]*BlockInfo
-	whitelistMap map[string]bool
-	customRules  map[string]bool
-	safeSearch   *SafeSearch
-	mu           sync.RWMutex
-	dataDir      string
-	lastUpdate   time.Time
-	totalRules   int
-	updateDone   chan struct{}
-	httpClient   *http.Client
+	cfg     *config.Config
+	dataDir string
+	store   *ListStore
+
+	st  atomic.Pointer[state]   // derived from the configuration
+	idx atomic.Pointer[indexes] // derived from filter lists
+
+	clientInfo atomic.Value // ClientInfo
+
+	applyMu sync.Mutex // serializes ApplyConfig, so the newest configuration wins
+
+	// background list worker
+	ctx       context.Context // cancelled by Stop, aborts running downloads
+	cancel    context.CancelFunc
+	syncCh    chan struct{}
+	refreshCh chan refreshReq
+	wg        sync.WaitGroup
+
+	statusMu sync.RWMutex
+	status   workerStatus
+
+	clMu     sync.Mutex
+	compiled map[string]*compiledList // parsed lists by compiledKey; guarded by clMu
+	parsed   atomic.Bool              // lists were parsed since the last sync
+
+	pubMu     sync.Mutex
+	published time.Time // when idx was last rebuilt; guarded by pubMu
+	pubTimer  *time.Timer
 }
 
-// BlockInfo stores info about why a domain is blocked
-type BlockInfo struct {
-	ListName string
-	Rule     string
-}
-
-// New creates a new filtering engine
-func New(cfg *config.Config, dataDir string) *Engine {
+// New creates the engine. Call Start to load lists.
+func New(cfg *config.Config, dataDir string, store *ListStore) *Engine {
 	e := &Engine{
-		cfg:          cfg,
-		blockedMap:   make(map[string]*BlockInfo),
-		whitelistMap: make(map[string]bool),
-		customRules:  make(map[string]bool),
-		safeSearch:   NewSafeSearch(cfg),
-		dataDir:      dataDir,
+		cfg:       cfg,
+		dataDir:   dataDir,
+		store:     store,
+		syncCh:    make(chan struct{}, 1),
+		refreshCh: make(chan refreshReq, 8),
+		compiled:  make(map[string]*compiledList),
 	}
-	e.httpClient = e.createHTTPClient()
+	e.ctx, e.cancel = context.WithCancel(context.Background())
+	e.st.Store(compileState(cfg.Snapshot()))
+	e.idx.Store(&indexes{})
 	return e
 }
 
-// createHTTPClient creates an HTTP client that uses bootstrap DNS servers
-// instead of the system resolver (which may point to SOWA itself)
-func (e *Engine) createHTTPClient() *http.Client {
-	bootstrapDNS := []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"}
-	if len(e.cfg.DNS.BootstrapDNS) > 0 {
-		bootstrapDNS = make([]string, 0, len(e.cfg.DNS.BootstrapDNS))
-		for _, s := range e.cfg.DNS.BootstrapDNS {
-			s = strings.TrimSpace(s)
-			if s == "" {
-				continue
-			}
-			if !strings.Contains(s, ":") {
-				s = s + ":53"
-			}
-			bootstrapDNS = append(bootstrapDNS, s)
-		}
-		if len(bootstrapDNS) == 0 {
-			bootstrapDNS = []string{"1.1.1.1:53", "8.8.8.8:53"}
-		}
-	}
-
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			d := net.Dialer{Timeout: 5 * time.Second}
-			for _, dns := range bootstrapDNS {
-				conn, err := d.DialContext(ctx, "udp", dns)
-				if err == nil {
-					return conn, nil
-				}
-			}
-			return d.DialContext(ctx, network, address)
-		},
-	}
-
-	return &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout:  10 * time.Second,
-				Resolver: resolver,
-			}).DialContext,
-			TLSHandshakeTimeout: 10 * time.Second,
-		},
+// SetClientInfo connects the DHCP server for MAC / host name lookups
+func (e *Engine) SetClientInfo(ci ClientInfo) {
+	if ci != nil {
+		e.clientInfo.Store(ci)
 	}
 }
 
-// Start initializes the filtering engine and loads all lists
-func (e *Engine) Start() error {
-	log.Println("[Filter] Starting filtering engine...")
-
-	// Load blocklists
-	if err := e.LoadBlockLists(); err != nil {
-		log.Printf("[Filter] Warning: error loading blocklists: %v", err)
-	}
-
-	// Load whitelists
-	if err := e.LoadWhiteLists(); err != nil {
-		log.Printf("[Filter] Warning: error loading whitelists: %v", err)
-	}
-
-	// Load custom rules
-	e.loadCustomRules()
-
-	// Start auto-update scheduler
-	e.startAutoUpdate()
-
-	log.Printf("[Filter] Engine started with %d blocked domains", e.totalRules)
-	return nil
-}
-
-// Stop stops the filtering engine and its background goroutines
-func (e *Engine) Stop() {
-	if e.updateDone != nil {
-		close(e.updateDone)
-	}
-}
-
-// startAutoUpdate launches the periodic blocklist refresh goroutine
-func (e *Engine) startAutoUpdate() {
-	interval := e.cfg.Filtering.AutoUpdateInterval
-	if interval <= 0 {
-		log.Println("[Filter] Auto-update disabled")
-		return
-	}
-
-	e.updateDone = make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(time.Duration(interval) * time.Hour)
-		defer ticker.Stop()
-		log.Printf("[Filter] Auto-update scheduler started (every %d hours)", interval)
-		for {
-			select {
-			case <-ticker.C:
-				log.Println("[Filter] Auto-update: refreshing blocklists...")
-				if err := e.Refresh(); err != nil {
-					log.Printf("[Filter] Auto-update error: %v", err)
-				} else {
-					log.Printf("[Filter] Auto-update completed: %d blocked domains", e.totalRules)
-				}
-			case <-e.updateDone:
-				log.Println("[Filter] Auto-update scheduler stopped")
-				return
-			}
-		}
-	}()
-}
-
-// Check verifies if a domain should be blocked
-func (e *Engine) Check(domain, clientIP string) Result {
-	if !e.cfg.Filtering.Enabled {
-		return Result{IsBlocked: false}
-	}
-
-	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
-
-	// Check parental control schedule first (blocks everything outside allowed hours)
-	if e.cfg.Filtering.Parental.Enabled && e.cfg.Filtering.Parental.ScheduleEnabled {
-		if !e.isWithinSchedule() {
-			return Result{
-				IsBlocked: true,
-				Reason:    "parental_schedule",
-				Rule:      "Internet access is not allowed at this time",
-				ListName:  "Parental Controls",
-			}
-		}
-	}
-
-	// Check whitelist first
-	if e.isWhitelisted(domain) {
-		return Result{IsBlocked: false}
-	}
-
-	// Check parental control categories
-	if e.cfg.Filtering.Parental.Enabled {
-		if result := e.checkParentalCategories(domain); result.IsBlocked {
-			return result
-		}
-	}
-
-	// Check custom rules
-	if rule, blocked := e.checkCustomRules(domain); blocked {
-		return Result{
-			IsBlocked: true,
-			Reason:    "custom_rule",
-			Rule:      rule,
-			ListName:  "Custom Rules",
-		}
-	}
-
-	// Check Blocked Services
-	if service, blocked := e.checkBlockedServices(domain); blocked {
-		return Result{
-			IsBlocked: true,
-			Reason:    "blocked_service",
-			Rule:      domain,
-			ListName:  service,
-		}
-	}
-
-	// Check Safe Search
-	if e.cfg.Filtering.SafeSearch.Enabled {
-		if result := e.safeSearch.Check(domain); result.IsBlocked {
-			return result
-		}
-	}
-
-	// Check forced safe search from parental controls (overrides individual engine settings)
-	if e.cfg.Filtering.Parental.Enabled && e.cfg.Filtering.Parental.ForceSafeSearch {
-		for engine, mappings := range safeSearchRewrites {
-			if safeDomain, ok := mappings[domain]; ok && safeDomain != domain {
-				return Result{
-					IsBlocked: true,
-					Reason:    "safesearch",
-					Rule:      domain + " -> " + safeDomain,
-					ListName:  "Parental: Safe Search (" + engine + ")",
-				}
-			}
-		}
-	}
-
-	// Check per-client config
-	clientCfg := e.getClientConfig(clientIP)
-	if clientCfg != nil && !clientCfg.FilteringEnabled {
-		return Result{IsBlocked: false}
-	}
-
-	// Check blocklists
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-
-	// Exact match
-	if info, ok := e.blockedMap[domain]; ok {
-		return Result{
-			IsBlocked: true,
-			Reason:    "blocklist",
-			Rule:      info.Rule,
-			ListName:  info.ListName,
-		}
-	}
-
-	// Subdomain match - check parent domains
-	parts := strings.Split(domain, ".")
-	for i := 1; i < len(parts); i++ {
-		parent := strings.Join(parts[i:], ".")
-		if info, ok := e.blockedMap[parent]; ok {
-			return Result{
-				IsBlocked: true,
-				Reason:    "blocklist",
-				Rule:      fmt.Sprintf("*.%s", info.Rule),
-				ListName:  info.ListName,
-			}
-		}
-	}
-
-	return Result{IsBlocked: false}
-}
-
-// LoadBlockLists downloads and loads all enabled blocklists
-func (e *Engine) LoadBlockLists() error {
-	// Download all lists concurrently (max 5 at a time)
-	type listResult struct {
-		name    string
-		domains []string
-		err     error
-	}
-
-	var enabledLists []config.BlockListConfig
-	for _, bl := range e.cfg.Filtering.BlockLists {
-		if bl.Enabled {
-			enabledLists = append(enabledLists, bl)
-		}
-	}
-
-	results := make([]listResult, len(enabledLists))
-	sem := make(chan struct{}, 5) // max 5 concurrent downloads
-	var wg sync.WaitGroup
-
-	for i, bl := range enabledLists {
-		wg.Add(1)
-		go func(idx int, bl config.BlockListConfig) {
-			defer wg.Done()
-			sem <- struct{}{}        // acquire
-			defer func() { <-sem }() // release
-
-			var domains []string
-			var err error
-			switch bl.Type {
-			case "file":
-				domains, err = e.loadListFromFile(bl.URL)
-			default:
-				domains, err = e.downloadList(bl.URL, bl.Name)
-			}
-			results[idx] = listResult{name: bl.Name, domains: domains, err: err}
-		}(i, bl)
-	}
-	wg.Wait()
-
-	// Merge results under lock
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	e.blockedMap = make(map[string]*BlockInfo)
-	e.totalRules = 0
-
-	for _, res := range results {
-		if res.err != nil {
-			log.Printf("[Filter] Error loading blocklist '%s': %v", res.name, res.err)
-			continue
-		}
-		for _, domain := range res.domains {
-			e.blockedMap[domain] = &BlockInfo{
-				ListName: res.name,
-				Rule:     domain,
-			}
-		}
-		log.Printf("[Filter] Loaded blocklist '%s': %d domains", res.name, len(res.domains))
-	}
-
-	// Use actual unique domain count, not sum of all lists (avoids duplicates)
-	e.totalRules = len(e.blockedMap)
-
-	e.lastUpdate = time.Now()
-	return nil
-}
-
-// LoadWhiteLists loads all enabled whitelists
-func (e *Engine) LoadWhiteLists() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	e.whitelistMap = make(map[string]bool)
-
-	for _, wl := range e.cfg.Filtering.WhiteLists {
-		if !wl.Enabled {
-			continue
-		}
-
-		var domains []string
-		var err error
-
-		switch wl.Type {
-		case "url":
-			domains, err = e.downloadList(wl.URL, wl.Name)
-		case "file":
-			domains, err = e.loadListFromFile(wl.URL)
-		default:
-			domains, err = e.downloadList(wl.URL, wl.Name)
-		}
-
-		if err != nil {
-			log.Printf("[Filter] Error loading whitelist '%s': %v", wl.Name, err)
-			continue
-		}
-
-		for _, domain := range domains {
-			e.whitelistMap[domain] = true
-		}
-
-		log.Printf("[Filter] Loaded whitelist '%s': %d domains", wl.Name, len(domains))
-	}
-
-	return nil
-}
-
-// downloadList downloads a blocklist from a URL and saves it locally
-func (e *Engine) downloadList(rawURL, name string) ([]string, error) {
-	// Check if we have a cached version
-	cacheFile := filepath.Join(e.dataDir, "blacklist", sanitizeFilename(name)+".txt")
-
-	// Try to download with retry
-	log.Printf("[Filter] Downloading list '%s' from %s", name, rawURL)
-
-	var resp *http.Response
-	var err error
-	maxRetries := 3
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		resp, err = e.httpClient.Get(rawURL)
-		if err == nil && resp.StatusCode == http.StatusOK {
-			break
-		}
-		if resp != nil {
-			resp.Body.Close()
-		}
-		if attempt < maxRetries {
-			wait := time.Duration(attempt) * 2 * time.Second
-			log.Printf("[Filter] Download attempt %d/%d failed for '%s', retrying in %v...", attempt, maxRetries, name, wait)
-			time.Sleep(wait)
-		}
-	}
-
-	if err != nil {
-		// All retries failed, try to use cached version
-		log.Printf("[Filter] Download failed after %d attempts, trying cached version: %v", maxRetries, err)
-		return e.loadListFromFile(cacheFile)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		log.Printf("[Filter] Download returned status %d for '%s', trying cache", resp.StatusCode, name)
-		return e.loadListFromFile(cacheFile)
-	}
-
-	// Parse and save
-	domains := parseHostsList(resp.Body)
-
-	// Save to cache
-	if err := e.saveListToFile(cacheFile, domains); err != nil {
-		log.Printf("[Filter] Warning: failed to cache list '%s': %v", name, err)
-	}
-
-	return domains, nil
-}
-
-// loadListFromFile loads a blocklist from a local file
-func (e *Engine) loadListFromFile(path string) ([]string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open file %s: %w", path, err)
-	}
-	defer file.Close()
-
-	return parseHostsList(file), nil
-}
-
-// saveListToFile saves domains to a local file
-func (e *Engine) saveListToFile(path string, domains []string) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-
-	file, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	writer := bufio.NewWriter(file)
-	for _, domain := range domains {
-		fmt.Fprintln(writer, domain)
-	}
-	return writer.Flush()
-}
-
-// parseHostsList parses a hosts-file or domain list
-func parseHostsList(r io.Reader) []string {
-	var domains []string
-	scanner := bufio.NewScanner(r)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-
-		// Skip empty lines and comments
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") {
-			continue
-		}
-
-		// Handle hosts file format: "0.0.0.0 domain.com" or "127.0.0.1 domain.com"
-		if strings.HasPrefix(line, "0.0.0.0") || strings.HasPrefix(line, "127.0.0.1") {
-			parts := strings.Fields(line)
-			if len(parts) >= 2 {
-				domain := strings.ToLower(parts[1])
-				if isValidDomain(domain) {
-					domains = append(domains, domain)
-				}
-			}
-			continue
-		}
-
-		// Handle AdGuard-style rules: "||domain.com^"
-		if strings.HasPrefix(line, "||") {
-			domain := strings.TrimPrefix(line, "||")
-			domain = strings.TrimSuffix(domain, "^")
-			domain = strings.TrimSuffix(domain, "$important")
-			domain = strings.Split(domain, "$")[0]
-			domain = strings.ToLower(domain)
-			if isValidDomain(domain) {
-				domains = append(domains, domain)
-			}
-			continue
-		}
-
-		// Handle plain domain format
-		domain := strings.ToLower(line)
-		if isValidDomain(domain) {
-			domains = append(domains, domain)
-		}
-	}
-
-	return domains
-}
-
-// isValidDomain performs basic domain validation
-func isValidDomain(domain string) bool {
-	if len(domain) == 0 || len(domain) > 253 {
-		return false
-	}
-	if domain == "localhost" || domain == "local" {
-		return false
-	}
-	if !strings.Contains(domain, ".") {
-		return false
-	}
-	// Basic character check (allow * for wildcards)
-	for _, c := range domain {
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '*') {
-			return false
-		}
-	}
-	return true
-}
-
-// isWhitelisted checks if a domain is in the whitelist
-func (e *Engine) isWhitelisted(domain string) bool {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-
-	if e.whitelistMap[domain] {
-		return true
-	}
-
-	// Check parent domains
-	parts := strings.Split(domain, ".")
-	for i := 1; i < len(parts); i++ {
-		parent := strings.Join(parts[i:], ".")
-		if e.whitelistMap[parent] {
-			return true
-		}
-	}
-
-	return false
-}
-
-// normalizeRuleDomain extracts a clean domain from an AdGuard-style rule or URL input.
-// Handles: ||domain.com^, http://domain.com/path, https://www.domain.com, etc.
-func normalizeRuleDomain(rule string) string {
-	s := rule
-
-	// Strip AdGuard-style prefixes/suffixes
-	s = strings.TrimPrefix(s, "||")
-	s = strings.TrimSuffix(s, "^")
-	s = strings.TrimSuffix(s, "$important")
-	if idx := strings.Index(s, "$"); idx > 0 {
-		s = s[:idx]
-	}
-
-	// Strip URL schemes
-	s = strings.TrimPrefix(s, "https://")
-	s = strings.TrimPrefix(s, "http://")
-
-	// Strip paths (everything after first /)
-	if idx := strings.Index(s, "/"); idx > 0 {
-		s = s[:idx]
-	}
-
-	// Strip port
-	if idx := strings.LastIndex(s, ":"); idx > 0 {
-		s = s[:idx]
-	}
-
-	s = strings.ToLower(strings.TrimSpace(s))
-	s = strings.TrimSuffix(s, ".")
-
-	return s
-}
-
-// matchesDomainRule checks if a queried domain matches a rule domain.
-// It handles exact matches, subdomain matches, www-variant matches, and wildcards.
-func matchesDomainRule(domain, domainNoWWW, ruleDomain string) bool {
-	if ruleDomain == "" {
-		return false
-	}
-
-	// Handle wildcard patterns like *.domain.com
-	if strings.HasPrefix(ruleDomain, "*.") {
-		baseDomain := strings.TrimPrefix(ruleDomain, "*.")
-		baseNoWWW := strings.TrimPrefix(baseDomain, "www.")
-		return domain == baseDomain || domainNoWWW == baseNoWWW ||
-			strings.HasSuffix(domain, "."+baseNoWWW)
-	}
-
-	// Strip www from rule too for comparison
-	ruleNoWWW := strings.TrimPrefix(ruleDomain, "www.")
-
-	// Match exact domain (with and without www on both sides)
-	if domain == ruleDomain || domain == ruleNoWWW ||
-		domainNoWWW == ruleDomain || domainNoWWW == ruleNoWWW {
-		return true
-	}
-
-	// Match subdomains (e.g. sub.point.md matches rule point.md)
-	if strings.HasSuffix(domain, "."+ruleNoWWW) {
-		return true
-	}
-
-	return false
-}
-
-// checkCustomRules checks domain against custom user rules
-func (e *Engine) checkCustomRules(domain string) (string, bool) {
-	// Normalize domain — strip www. prefix for matching
-	domainNoWWW := strings.TrimPrefix(domain, "www.")
-
-	// First pass: check allow rules (@@)
-	for _, rule := range e.cfg.Filtering.CustomRules {
-		rule = strings.TrimSpace(rule)
-		if rule == "" || strings.HasPrefix(rule, "#") {
-			continue
-		}
-		if !strings.HasPrefix(rule, "@@") {
-			continue
-		}
-
-		allowDomain := normalizeRuleDomain(strings.TrimPrefix(rule, "@@"))
-		if matchesDomainRule(domain, domainNoWWW, allowDomain) {
-			return "", false // Explicitly allowed
-		}
-	}
-
-	// Second pass: check block rules
-	for _, rule := range e.cfg.Filtering.CustomRules {
-		rule = strings.TrimSpace(rule)
-		if rule == "" || strings.HasPrefix(rule, "#") || strings.HasPrefix(rule, "@@") {
-			continue
-		}
-
-		blockDomain := normalizeRuleDomain(rule)
-		if matchesDomainRule(domain, domainNoWWW, blockDomain) {
-			return rule, true
-		}
-	}
-
-	return "", false
-}
-
-// loadCustomRules loads custom rules from config
-func (e *Engine) loadCustomRules() {
-	e.customRules = make(map[string]bool)
-	for _, rule := range e.cfg.Filtering.CustomRules {
-		rule = strings.TrimSpace(rule)
-		if rule != "" && !strings.HasPrefix(rule, "#") {
-			e.customRules[rule] = true
-		}
-	}
-}
-
-// getClientConfig retrieves per-client configuration
-func (e *Engine) getClientConfig(clientIP string) *config.ClientConfig {
-	for i, client := range e.cfg.Clients {
-		for _, id := range client.IDs {
-			if id == clientIP {
-				return &e.cfg.Clients[i]
-			}
-		}
+func (e *Engine) info() ClientInfo {
+	if v, ok := e.clientInfo.Load().(ClientInfo); ok {
+		return v
 	}
 	return nil
 }
 
-// sanitizeFilename makes a string safe for use as a filename
-func sanitizeFilename(name string) string {
-	replacer := strings.NewReplacer(
-		"/", "_",
-		"\\", "_",
-		":", "_",
-		"*", "_",
-		"?", "_",
-		"\"", "_",
-		"<", "_",
-		">", "_",
-		"|", "_",
-		" ", "_",
-	)
-	return replacer.Replace(name)
+// ApplyConfig makes a configuration change effective. Everything that is
+// already in memory applies when it returns; lists that must be read from
+// disk or downloaded follow in the background.
+func (e *Engine) ApplyConfig() {
+	e.applyMu.Lock()
+	e.st.Store(compileState(e.cfg.Snapshot()))
+	e.applyMu.Unlock()
+	e.publish()
+	e.requestSync()
 }
 
-// blockedServiceDomains maps service names to their domains
-var blockedServiceDomains = map[string][]string{
-	"facebook": {
-		"facebook.com", "facebook.net", "fbcdn.net", "fbcdn.com", "fbsbx.com",
-		"fb.com", "fb.me", "messenger.com", "facebookcorewwwi.onion",
-	},
-	"instagram": {
-		"instagram.com", "cdninstagram.com", "instagr.am",
-	},
-	"twitter": {
-		"twitter.com", "t.co", "twimg.com", "tweetdeck.com", "x.com",
-	},
-	"youtube": {
-		"youtube.com", "youtu.be", "ytimg.com", "googlevideo.com",
-		"youtube-nocookie.com", "youtube-ui.l.google.com",
-	},
-	"tiktok": {
-		"tiktok.com", "tiktokcdn.com", "musical.ly", "tiktokv.com",
-		"byteoversea.com", "ibytedtos.com", "muscdn.com",
-	},
-	"snapchat": {
-		"snapchat.com", "snap.com", "snapkit.co", "bitmoji.com",
-	},
-	"discord": {
-		"discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media",
-	},
-	"telegram": {
-		"telegram.org", "t.me", "telegram.me", "telesco.pe",
-	},
-	"whatsapp": {
-		"whatsapp.com", "whatsapp.net",
-	},
-	"twitch": {
-		"twitch.tv", "twitchcdn.net", "twitchsvc.net", "jtvnw.net",
-	},
-	"netflix": {
-		"netflix.com", "nflximg.net", "nflxvideo.net", "nflxso.net", "nflxext.com",
-	},
-	"spotify": {
-		"spotify.com", "scdn.co", "spotifycdn.com", "audio-ak-spotify-com.akamaized.net",
-	},
-	"reddit": {
-		"reddit.com", "redd.it", "redditmedia.com", "redditstatic.com",
-	},
-	"pinterest": {
-		"pinterest.com", "pinimg.com",
-	},
-	"steam": {
-		"steampowered.com", "steamcommunity.com", "steamstatic.com",
-		"steamusercontent.com", "steamcontent.com",
-	},
-	"epicgames": {
-		"epicgames.com", "unrealengine.com", "fortnite.com",
-	},
-	"amazon": {
-		"amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it",
-		"amazon.es", "amazon.ca", "amazon.co.jp",
-	},
-	"ebay": {
-		"ebay.com", "ebay.co.uk", "ebay.de", "ebaystatic.com", "ebayimg.com",
-	},
-	"roblox": {
-		"roblox.com", "rbxcdn.com", "roblox.qq.com",
-	},
-	"vk": {
-		"vk.com", "vkontakte.ru", "vk.me", "userapi.com",
-	},
-	"tumblr": {
-		"tumblr.com",
-	},
-	"linkedin": {
-		"linkedin.com", "licdn.com",
-	},
-	"skype": {
-		"skype.com", "skypeassets.com",
-	},
-}
-
-// checkBlockedServices checks if a domain belongs to a blocked service
-func (e *Engine) checkBlockedServices(domain string) (string, bool) {
-	for _, service := range e.cfg.Filtering.BlockedServices {
-		service = strings.ToLower(service)
-		domains, ok := blockedServiceDomains[service]
-		if !ok {
-			continue
-		}
-		for _, d := range domains {
-			if domain == d || strings.HasSuffix(domain, "."+d) {
-				return service, true
-			}
-		}
-	}
-	return "", false
-}
-
-// GetAvailableServices returns the list of services that can be blocked
-func GetAvailableServices() []string {
-	services := make([]string, 0, len(blockedServiceDomains))
-	for k := range blockedServiceDomains {
-		services = append(services, k)
-	}
-	return services
-}
-
-// GetStats returns filtering statistics
-func (e *Engine) GetStats() map[string]interface{} {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-
-	return map[string]interface{}{
-		"total_rules":    e.totalRules,
-		"blocklists":     len(e.cfg.Filtering.BlockLists),
-		"whitelists":     len(e.cfg.Filtering.WhiteLists),
-		"custom_rules":   len(e.cfg.Filtering.CustomRules),
-		"last_update":    e.lastUpdate.Format(time.RFC3339),
-		"whitelist_size": len(e.whitelistMap),
+// requestSync wakes the worker up
+func (e *Engine) requestSync() {
+	select {
+	case e.syncCh <- struct{}{}:
+	default: // already pending
 	}
 }
 
-// AddCustomRule adds a custom filtering rule
-func (e *Engine) AddCustomRule(rule string) {
-	e.cfg.Filtering.CustomRules = append(e.cfg.Filtering.CustomRules, rule)
-	e.loadCustomRules()
+// ProtectionEnabled reports whether filtering is on and not paused
+func (e *Engine) ProtectionEnabled() bool {
+	return e.st.Load().active(time.Now())
 }
 
-// RemoveCustomRule removes a custom filtering rule
-func (e *Engine) RemoveCustomRule(rule string) {
-	var newRules []string
-	for _, r := range e.cfg.Filtering.CustomRules {
-		if r != rule {
-			newRules = append(newRules, r)
-		}
+// PausedUntil returns the end of the current protection pause (zero if none)
+func (e *Engine) PausedUntil() time.Time {
+	st := e.st.Load()
+	if st.pausedUntil.After(time.Now()) {
+		return st.pausedUntil
 	}
-	e.cfg.Filtering.CustomRules = newRules
-	e.loadCustomRules()
+	return time.Time{}
 }
 
-// RefreshSafeSearch rebuilds the safe search rewrite map after config changes
-func (e *Engine) RefreshSafeSearch() {
-	if e.safeSearch != nil {
-		e.safeSearch.Refresh()
-	}
+// ---------------------------------------------------------------------
+// Query path
+// ---------------------------------------------------------------------
+
+// Profile returns the settings that apply to a client. clientID is the
+// DoH/DoT client identifier (may be empty).
+func (e *Engine) Profile(addr netip.Addr, clientID string) *Profile {
+	st := e.st.Load()
+	return st.clients.lookup(addr.Unmap(), clientID, e.info(), st.global)
 }
 
-// GetSafeSearchRewrite returns the safe search CNAME target for a domain, if any
-func (e *Engine) GetSafeSearchRewrite(domain string) (string, bool) {
-	// If parental control forces safe search, check all engines
-	if e.cfg.Filtering.Parental.Enabled && e.cfg.Filtering.Parental.ForceSafeSearch {
-		domain = strings.ToLower(strings.TrimSuffix(domain, "."))
-		for _, mappings := range safeSearchRewrites {
-			if safeDomain, ok := mappings[domain]; ok && safeDomain != domain {
-				return safeDomain, true
-			}
-		}
+// Check filters a query for domain (lowercase, without the trailing dot)
+func (e *Engine) Check(domain string, qtype uint16, p *Profile) Result {
+	st := e.st.Load()
+	if p == nil {
+		p = st.global
 	}
 
-	if e.safeSearch == nil || !e.cfg.Filtering.SafeSearch.Enabled {
-		return "", false
+	// DNS rewrites and custom "IP domain" rules work even when protection is
+	// paused: they often provide local names (nas.home → 192.168.1.10).
+	if r, ok := st.rewrites.lookup(domain); ok {
+		return r
 	}
-	return e.safeSearch.GetRewrite(domain)
-}
-
-// Refresh reloads all lists
-func (e *Engine) Refresh() error {
-	if err := e.LoadBlockLists(); err != nil {
-		return err
-	}
-	if err := e.LoadWhiteLists(); err != nil {
-		return err
-	}
-	e.loadCustomRules()
-	return nil
-}
-
-// ==================== Parental Controls ====================
-
-// isWithinSchedule checks if the current time is within the allowed internet hours
-func (e *Engine) isWithinSchedule() bool {
-	p := e.cfg.Filtering.Parental
-	if !p.ScheduleEnabled {
-		return true
+	if ips, ok := st.custom.HostsIPs(domain); ok {
+		return Result{Action: ActionRewrite, Reason: ReasonRewrite, Rule: "custom rule", IPs: ips}
 	}
 
 	now := time.Now()
-	weekday := now.Weekday()
-	isWeekend := weekday == time.Saturday || weekday == time.Sunday
+	if p.offline(now) {
+		return Result{Action: ActionBlock, Reason: ReasonDevice}
+	}
+	if !st.active(now) {
+		return Result{}
+	}
+	var buf [8]level
+	q := nameQuery(domain, buf[:])
+	return e.check(st, e.idx.Load(), &q, p, false)
+}
 
-	var fromStr, toStr string
-	if isWeekend && p.WeekendFrom != "" && p.WeekendTo != "" {
-		fromStr = p.WeekendFrom
-		toStr = p.WeekendTo
+// CheckCNAME filters a CNAME target found in an upstream answer, so that
+// trackers hidden behind first-party CNAMEs are blocked too.
+func (e *Engine) CheckCNAME(target string, p *Profile) Result {
+	st := e.st.Load()
+	if p == nil {
+		p = st.global
+	}
+	if !st.active(time.Now()) {
+		return Result{}
+	}
+	var buf [8]level
+	q := nameQuery(target, buf[:])
+	r := e.check(st, e.idx.Load(), &q, p, true)
+	if r.Blocked() {
+		r.CNAME = target
+		return r
+	}
+	return Result{}
+}
+
+// CheckIP filters an address found in an upstream answer: some lists know the
+// addresses of servers whose names change every day. The result can also be
+// that an exception allows the address.
+func (e *Engine) CheckIP(ip netip.Addr, p *Profile) Result {
+	st := e.st.Load()
+	if p == nil {
+		p = st.global
+	}
+	if !st.active(time.Now()) {
+		return Result{}
+	}
+	q := ipQuery(ip)
+	r := e.check(st, e.idx.Load(), &q, p, true)
+	if r.Blocked() {
+		r.CNAME = q.name
+	}
+	return r
+}
+
+// check applies everything except rewrites. answer means that q was found in
+// the answer, some checks look only at the question.
+func (e *Engine) check(st *state, ix *indexes, q *query, p *Profile, answer bool) Result {
+	// 1. Custom rules: user exceptions and blocks
+	if m, blocked, allowed := st.custom.check(q); allowed {
+		return Result{Action: ActionAllow, Reason: ReasonCustomAllow, Rule: m.Rule}
+	} else if blocked && p.filtering {
+		return Result{Action: ActionBlock, Reason: ReasonCustomBlock, Rule: m.Rule}
+	}
+
+	// 2. Allowlists
+	if m, l, _, allowed := ix.allow.check(q); allowed {
+		return Result{Action: ActionAllow, Reason: ReasonAllowlist, Rule: m.Rule, ListID: l.src.ID, ListName: l.src.Name}
+	}
+
+	// 3. Parental control schedule: no internet outside the allowed hours
+	if p.parental && p.schedule != nil && !answer && p.schedule.blockedAt(time.Now()) {
+		return Result{Action: ActionBlock, Reason: ReasonSchedule, Rule: "outside allowed hours"}
+	}
+
+	// 4. Blocked services
+	if p.services != nil {
+		if m, blocked, _ := p.services.rs.check(q); blocked {
+			svc := p.services.ids[m.Src]
+			return Result{Action: ActionBlock, Reason: ReasonService, Rule: m.Rule, Service: svc, ListName: serviceName(svc)}
+		}
+	}
+
+	// 5. Parental control categories
+	if p.parental {
+		for i := range ix.parental {
+			c := &ix.parental[i]
+			if m, blocked, _ := c.builtin.check(q); blocked {
+				r := Result{Action: ActionBlock, Reason: ReasonParental, Rule: m.Rule, Category: c.id, ListName: c.name}
+				if m.Src >= 0 && int(m.Src) < len(c.services) {
+					r.Service = c.services[m.Src]
+				}
+				return r
+			}
+			if m, l, blocked, _ := c.group.check(q); blocked {
+				return Result{Action: ActionBlock, Reason: ReasonParental, Rule: m.Rule, Category: c.id, ListID: l.src.ID, ListName: l.src.Name}
+			}
+		}
+	}
+
+	// 6. Safe search
+	if !answer && p.safeSearch != nil {
+		if target, ok := p.safeSearch.Lookup(q.name); ok {
+			return Result{Action: ActionSafeSearch, Reason: ReasonSafeSearch, Rule: q.name + " → " + target, CNAME: target}
+		}
+	}
+
+	// 7. Safe browsing (malware, phishing, scam)
+	if p.safeBrowsing {
+		if m, l, blocked, _ := ix.sb.check(q); blocked {
+			return Result{Action: ActionBlock, Reason: ReasonSafeBrowsing, Rule: m.Rule, ListID: l.src.ID, ListName: l.src.Name}
+		}
+	}
+
+	// 8. Blocklists
+	if p.filtering {
+		m, l, blocked, allowed := ix.block.check(q)
+		switch {
+		case allowed:
+			return Result{Action: ActionAllow, Reason: ReasonListAllow, Rule: m.Rule, ListID: l.src.ID, ListName: l.src.Name}
+		case blocked:
+			return Result{Action: ActionBlock, Reason: ReasonBlocklist, Rule: m.Rule, ListID: l.src.ID, ListName: l.src.Name}
+		}
+	}
+	return Result{}
+}
+
+// BlocksAds reports whether the lists and rules for all devices stop most of the
+// big ad servers. The number of lists says nothing about that.
+func (e *Engine) BlocksAds() bool {
+	st, ix := e.st.Load(), e.idx.Load()
+	blocked := 0
+	for _, name := range AdServers {
+		var buf [8]level
+		q := nameQuery(name, buf[:])
+		if e.check(st, ix, &q, st.global, true).Blocked() { // "answer": the schedule does not count
+			blocked++
+		}
+	}
+	return 2*blocked >= len(AdServers)
+}
+
+// ClientName returns the display name of a client: its configured name,
+// else its DHCP host name.
+func (e *Engine) ClientName(addr netip.Addr, clientID string) string {
+	addr = addr.Unmap()
+	st := e.st.Load()
+	if p := st.clients.lookup(addr, clientID, e.info(), nil); p != nil && p.ClientName != "" {
+		return p.ClientName
+	}
+	if ci := e.info(); ci != nil && addr.IsValid() {
+		return ci.HostnameForIP(net.IP(addr.AsSlice()))
+	}
+	return ""
+}
+
+// ClientIPs returns the addresses of the configured client whose name makes
+// this host name (see HostLabel)
+func (e *Engine) ClientIPs(host string) []net.IP {
+	c := e.st.Load().clients.byHost[strings.ToLower(host)]
+	ips := slices.Clip(c.ips)
+	if info := e.info(); info != nil {
+		for _, mac := range c.macs {
+			if ip := info.IPForMAC(mac); ip != nil {
+				ips = append(ips, ip)
+			}
+		}
+	}
+	return ips
+}
+
+func serviceName(id string) string {
+	if s, ok := ServiceByID(id); ok {
+		return s.Name
+	}
+	return id
+}
+
+// ---------------------------------------------------------------------
+// List groups
+// ---------------------------------------------------------------------
+
+// compiledList is a parsed filter list
+type compiledList struct {
+	src     ListSource
+	rs      *RuleSet
+	rules   int
+	skipped int
+	hash    string
+	loaded  time.Time
+}
+
+// listGroup is an ordered set of lists checked together: "@@" rules in any
+// list of the group override blocking rules of the others.
+type listGroup struct {
+	lists    []*compiledList
+	hasAllow bool
+}
+
+func newListGroup(lists []*compiledList) listGroup {
+	g := listGroup{lists: lists}
+	for _, l := range lists {
+		if l.rs.hasAllow() {
+			g.hasAllow = true
+		}
+	}
+	return g
+}
+
+// check returns the deciding rule within the group.
+// Precedence: @@…$important > …$important > @@… > block.
+func (g *listGroup) check(q *query) (m Match, l *compiledList, blocked, allowed bool) {
+	var bm, am Match
+	var bl, al *compiledList
+	for _, cl := range g.lists {
+		if g.hasAllow && (al == nil || !am.Important) {
+			if a, ok := cl.rs.allow.find(q); ok && (al == nil || (a.Important && !am.Important)) {
+				am, al = a, cl
+			}
+		}
+		if bl == nil || !bm.Important {
+			if b, ok := cl.rs.block.find(q); ok && (bl == nil || (b.Important && !bm.Important)) {
+				bm, bl = b, cl
+				if !g.hasAllow {
+					break // nothing in this group can override the block
+				}
+			}
+		}
+	}
+	switch {
+	case al != nil && am.Important:
+		am.Allow = true
+		return am, al, false, true
+	case bl != nil && bm.Important:
+		return bm, bl, true, false
+	case al != nil:
+		am.Allow = true
+		return am, al, false, true
+	case bl != nil:
+		return bm, bl, true, false
+	}
+	return Match{}, nil, false, false
+}
+
+// categoryIndex is an enabled parental-control category
+type categoryIndex struct {
+	id       string
+	name     string
+	builtin  *RuleSet // built-in domains and services (Src = service index or -1)
+	services []string
+	group    listGroup
+}
+
+// indexes holds everything derived from filter lists
+type indexes struct {
+	block    listGroup
+	allow    listGroup
+	sb       listGroup
+	parental []categoryIndex
+}
+
+// ---------------------------------------------------------------------
+// Trace (Tools → "Check a domain")
+// ---------------------------------------------------------------------
+
+// Trace explains how a domain would be handled for a client
+type Trace struct {
+	Domain     string `json:"domain"`
+	Client     string `json:"client,omitempty"`
+	ClientName string `json:"client_name,omitempty"`
+	Protection bool   `json:"protection"`
+	Result
+	Action string `json:"action"` // pass | allow | block | rewrite | safesearch
+}
+
+// ActionName returns a stable name for an action
+func ActionName(a Action) string {
+	switch a {
+	case ActionAllow:
+		return "allow"
+	case ActionBlock:
+		return "block"
+	case ActionRewrite:
+		return "rewrite"
+	case ActionSafeSearch:
+		return "safesearch"
+	}
+	return "pass"
+}
+
+// CheckTrace runs a domain through the filter as if it came from client
+// (an IP address or ClientID; empty = global settings)
+func (e *Engine) CheckTrace(domain, client string, qtype uint16) Trace {
+	domain = NormalizeQueryDomain(domain)
+	t := Trace{Domain: domain, Client: client, Protection: e.ProtectionEnabled()}
+	var p *Profile
+	if addr, err := netip.ParseAddr(client); err == nil {
+		p = e.Profile(addr, "")
+	} else if client != "" {
+		p = e.Profile(netip.Addr{}, strings.ToLower(client))
 	} else {
-		fromStr = p.ScheduleFrom
-		toStr = p.ScheduleTo
+		p = e.st.Load().global
 	}
-
-	if fromStr == "" || toStr == "" {
-		return true
+	t.ClientName = p.ClientName
+	if ip, err := netip.ParseAddr(domain); err == nil {
+		t.Result = e.CheckIP(ip, p)
+	} else {
+		t.Result = e.Check(domain, qtype, p)
 	}
-
-	currentMinutes := now.Hour()*60 + now.Minute()
-	fromMinutes := parseTimeMinutes(fromStr)
-	toMinutes := parseTimeMinutes(toStr)
-
-	if fromMinutes < 0 || toMinutes < 0 {
-		return true
-	}
-
-	// Handle overnight schedules (e.g., from 22:00 to 07:00)
-	if fromMinutes > toMinutes {
-		return currentMinutes >= fromMinutes || currentMinutes <= toMinutes
-	}
-
-	return currentMinutes >= fromMinutes && currentMinutes <= toMinutes
-}
-
-// parseTimeMinutes parses "HH:MM" format to total minutes since midnight
-func parseTimeMinutes(s string) int {
-	parts := strings.Split(s, ":")
-	if len(parts) != 2 {
-		return -1
-	}
-	h, err1 := strconv.Atoi(parts[0])
-	m, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
-		return -1
-	}
-	return h*60 + m
-}
-
-// checkParentalCategories checks if a domain falls into a blocked parental category
-func (e *Engine) checkParentalCategories(domain string) Result {
-	p := e.cfg.Filtering.Parental
-
-	// Check service-based categories (social media, gaming)
-	type categoryCheck struct {
-		enabled  bool
-		services []string
-		name     string
-	}
-
-	serviceChecks := []categoryCheck{
-		{p.BlockSocialMedia, []string{"facebook", "instagram", "twitter", "tiktok", "snapchat",
-			"telegram", "whatsapp", "discord", "vk", "tumblr", "reddit", "pinterest", "linkedin"}, "Social Media"},
-		{p.BlockGaming, []string{"steam", "epicgames", "roblox", "twitch"}, "Gaming"},
-	}
-
-	for _, check := range serviceChecks {
-		if !check.enabled {
-			continue
-		}
-		for _, service := range check.services {
-			domains, ok := blockedServiceDomains[service]
-			if !ok {
-				continue
-			}
-			for _, d := range domains {
-				if domain == d || strings.HasSuffix(domain, "."+d) {
-					return Result{
-						IsBlocked: true,
-						Reason:    "parental_category",
-						Rule:      domain,
-						ListName:  "Parental: " + check.name,
-					}
-				}
-			}
-		}
-	}
-
-	// Check domain-based categories (adult, gambling, dating, drugs, video)
-	type domainCategory struct {
-		enabled bool
-		domains []string
-		name    string
-	}
-
-	domainChecks := []domainCategory{
-		{p.BlockAdult, parentalAdultDomains, "Adult Content"},
-		{p.BlockGambling, parentalGamblingDomains, "Gambling"},
-		{p.BlockDating, parentalDatingDomains, "Dating"},
-		{p.BlockDrugs, parentalDrugsDomains, "Drugs & Alcohol"},
-		{p.BlockVideo, parentalVideoDomains, "Video Platforms"},
-	}
-
-	for _, check := range domainChecks {
-		if !check.enabled {
-			continue
-		}
-		for _, d := range check.domains {
-			if domain == d || strings.HasSuffix(domain, "."+d) {
-				return Result{
-					IsBlocked: true,
-					Reason:    "parental_category",
-					Rule:      domain,
-					ListName:  "Parental: " + check.name,
-				}
-			}
-		}
-	}
-
-	return Result{IsBlocked: false}
-}
-
-// Parental control domain lists
-var parentalAdultDomains = []string{
-	"pornhub.com", "xvideos.com", "xhamster.com", "xnxx.com",
-	"redtube.com", "youporn.com", "tube8.com", "spankbang.com",
-	"chaturbate.com", "livejasmin.com", "stripchat.com",
-	"onlyfans.com", "fansly.com", "manyvids.com", "bongacams.com",
-	"cam4.com", "camsoda.com", "myfreecams.com", "flirt4free.com",
-	"brazzers.com", "realitykings.com", "bangbros.com",
-	"pornhubpremium.com", "ixxx.com", "hqporner.com",
-	"eporner.com", "tnaflix.com", "drtuber.com", "txxx.com",
-	"thumbzilla.com", "beeg.com", "porn.com", "4tube.com",
-	"sunporno.com", "sexvid.xxx", "fuq.com", "porntube.com",
-}
-
-var parentalGamblingDomains = []string{
-	"bet365.com", "888sport.com", "888casino.com", "888poker.com",
-	"pokerstars.com", "betfair.com", "williamhill.com", "unibet.com",
-	"bwin.com", "ladbrokes.com", "paddypower.com", "betway.com",
-	"draftkings.com", "fanduel.com", "1xbet.com", "parimatch.com",
-	"stake.com", "betano.com", "vulkanbet.com", "mostbet.com",
-	"1win.com", "pinup.com", "fonbet.com", "marathon.com",
-	"leon.com", "melbet.com", "betwinner.com", "22bet.com",
-	"casinox.com", "joycasino.com", "vulkanvegas.com",
-	"casino.com", "jackpotcity.com", "spinpalace.com",
-}
-
-var parentalDatingDomains = []string{
-	"tinder.com", "badoo.com", "match.com", "okcupid.com",
-	"bumble.com", "hinge.co", "pof.com", "zoosk.com",
-	"happn.com", "meetic.com", "lovoo.com", "mamba.ru",
-	"loveplanet.ru", "dating.com", "eharmony.com",
-	"elitesingles.com", "silversingles.com", "ourtime.com",
-	"grindr.com", "her.app", "taimi.com", "feeld.co",
-}
-
-var parentalDrugsDomains = []string{
-	"leafly.com", "weedmaps.com", "erowid.org",
-	"hightimes.com", "420science.com", "rollitup.org",
-	"grasscity.com", "dhgate.com", "alibaba.com",
-}
-
-var parentalVideoDomains = []string{
-	"youtube.com", "youtu.be", "ytimg.com", "googlevideo.com",
-	"youtube-nocookie.com", "tiktok.com", "tiktokcdn.com",
-	"dailymotion.com", "vimeo.com", "rutube.ru", "dzen.ru",
-	"bilibili.com", "nicovideo.jp", "vidio.com",
+	t.Action = ActionName(t.Result.Action)
+	return t
 }

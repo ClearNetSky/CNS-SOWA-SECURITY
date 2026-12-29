@@ -1,526 +1,827 @@
+// Package stats aggregates DNS query statistics into hourly and daily
+// buckets and keeps the query log.
 package stats
 
 import (
 	"encoding/json"
 	"log"
+	"maps"
+	"math"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
-	"strings"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/config"
+	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/netutil"
 )
 
-// Collector handles DNS query statistics
-type Collector struct {
-	mu        sync.RWMutex
-	dataDir   string
-	stats     *Statistics
-	queryChan chan QueryRecord
-	done      chan struct{}
+const (
+	statsVersion = 2
+
+	hourUnitTop = 200  // top entries kept per closed hourly bucket
+	dayUnitTop  = 1000 // top entries kept per closed daily bucket
+	liveMapMax  = 50000
+	maxClients  = 2000
+)
+
+// upstreamStat counts queries answered by one upstream
+type upstreamStat struct {
+	Count     int64   `json:"count"`
+	Errors    int64   `json:"errors"`
+	TimeSumMs float64 `json:"time_sum_ms"`
 }
 
-// Statistics holds aggregated stats
-type Statistics struct {
-	TotalQueries       int64            `json:"total_queries"`
-	BlockedQueries     int64            `json:"blocked_queries"`
-	CachedQueries      int64            `json:"cached_queries"`
-	RateLimitedQueries int64            `json:"rate_limited_queries"`
-	AverageTime        float64          `json:"average_time_ms"`
-	TopBlockedDomains  map[string]int64 `json:"top_blocked_domains"`
-	TopQueriedDomains  map[string]int64 `json:"top_queried_domains"`
-	TopClients         map[string]int64 `json:"top_clients"`
-	QueryTypes         map[string]int64 `json:"query_types"`
-	HourlyQueries      [24]int64        `json:"hourly_queries"`
-	HourlyBlocked      [24]int64        `json:"hourly_blocked"`
-	StartTime          time.Time        `json:"start_time"`
-	LastQuery          time.Time        `json:"last_query"`
-	LastHourlyResetDay int              `json:"last_hourly_reset_day"`
+// unit is one statistics bucket (an hour or a day)
+type unit struct {
+	Start        int64   `json:"start"` // unix seconds
+	Total        int64   `json:"total"`
+	Blocked      int64   `json:"blocked"`
+	SafeBrowsing int64   `json:"safebrowsing"`
+	Parental     int64   `json:"parental"`
+	SafeSearch   int64   `json:"safesearch"`
+	Rewritten    int64   `json:"rewritten"`
+	Cached       int64   `json:"cached"`
+	Errors       int64   `json:"errors"`
+	Refused      int64   `json:"refused"`
+	TimeSumMs    float64 `json:"time_sum_ms"`
+	TimeCount    int64   `json:"time_count"`
+
+	Domains        map[string]int64         `json:"domains,omitempty"`
+	BlockedDomains map[string]int64         `json:"blocked_domains,omitempty"`
+	Clients        map[string]int64         `json:"clients,omitempty"`
+	Services       map[string]int64         `json:"services,omitempty"`
+	Reasons        map[string]int64         `json:"reasons,omitempty"`
+	QTypes         map[string]int64         `json:"qtypes,omitempty"`
+	Upstreams      map[string]*upstreamStat `json:"upstreams,omitempty"`
 }
 
-// QueryRecord represents a single DNS query for recording
-type QueryRecord struct {
-	Domain    string        `json:"domain"`
-	Type      string        `json:"type"`
-	ClientIP  string        `json:"client_ip"`
-	Blocked   bool          `json:"blocked"`
-	Reason    string        `json:"reason"`
-	Duration  time.Duration `json:"duration"`
-	Timestamp time.Time     `json:"timestamp"`
+func newUnit(start int64) *unit {
+	return &unit{Start: start}
 }
 
-// QueryLogEntry represents a query in the log
-type QueryLogEntry struct {
-	Domain    string    `json:"domain"`
-	Type      string    `json:"type"`
-	ClientIP  string    `json:"client_ip"`
-	Blocked   bool      `json:"blocked"`
-	Reason    string    `json:"reason"`
-	Duration  string    `json:"duration"`
-	Timestamp time.Time `json:"timestamp"`
-}
-
-// QueryLog stores recent queries for the log view
-type QueryLog struct {
-	mu      sync.RWMutex
-	entries []QueryLogEntry
-	maxSize int
-	dataDir string
-	dirty   bool
-}
-
-var queryLog = &QueryLog{
-	entries: make([]QueryLogEntry, 0, 1000),
-	maxSize: 5000,
-}
-
-// NewCollector creates a new statistics collector
-func NewCollector(dataDir string) *Collector {
-	c := &Collector{
-		dataDir:   dataDir,
-		queryChan: make(chan QueryRecord, 10000),
-		done:      make(chan struct{}),
-		stats: &Statistics{
-			TopBlockedDomains: make(map[string]int64),
-			TopQueriedDomains: make(map[string]int64),
-			TopClients:        make(map[string]int64),
-			QueryTypes:        make(map[string]int64),
-			StartTime:         time.Now(),
-		},
+func inc(m *map[string]int64, key string) {
+	if key == "" {
+		return
 	}
+	if *m == nil {
+		*m = make(map[string]int64)
+	}
+	(*m)[key]++
+	if len(*m) > liveMapMax {
+		dropRarest(*m, liveMapMax*4/5)
+	}
+}
 
-	// Set dataDir on query log for persistence
-	queryLog.dataDir = dataDir
+// dropRarest removes rare names until size are left. The size must be clearly
+// below the limit that triggers it: otherwise every further new name would
+// scan the whole map again.
+func dropRarest(m map[string]int64, size int) {
+	for limit := int64(1); len(m) > size; limit *= 2 {
+		for k, v := range m {
+			if v <= limit && len(m) > size {
+				delete(m, k)
+			}
+		}
+	}
+}
 
-	// Try to load existing stats
+func (u *unit) add(e *Entry) {
+	u.Total++
+	switch e.Status {
+	case StatusBlocked:
+		u.Blocked++
+		inc(&u.BlockedDomains, e.Domain)
+		inc(&u.Reasons, e.Reason)
+		switch e.Reason {
+		case "safebrowsing":
+			u.SafeBrowsing++
+		case "parental", "schedule":
+			u.Parental++
+		}
+		inc(&u.Services, e.Service)
+	case StatusSafeSearch:
+		u.SafeSearch++
+	case StatusRewritten:
+		u.Rewritten++
+	case StatusError:
+		u.Errors++
+	case StatusRefused:
+		u.Refused++
+	}
+	if e.Cached {
+		u.Cached++
+	}
+	if e.Status != StatusRefused {
+		u.TimeSumMs += e.ElapsedMs
+		u.TimeCount++
+	}
+	inc(&u.Domains, e.Domain)
+	inc(&u.Clients, e.device())
+	inc(&u.QTypes, e.QType)
+	if e.Upstream != "" && !e.Cached {
+		if u.Upstreams == nil {
+			u.Upstreams = make(map[string]*upstreamStat)
+		}
+		us := u.Upstreams[e.Upstream]
+		if us == nil {
+			us = &upstreamStat{}
+			u.Upstreams[e.Upstream] = us
+		}
+		us.Count++
+		us.TimeSumMs += e.ElapsedMs
+		if e.Status == StatusError {
+			us.Errors++
+		}
+	}
+}
+
+// clone returns an independent copy
+func (u *unit) clone() *unit {
+	c := *u
+	for _, m := range []*map[string]int64{&c.Domains, &c.BlockedDomains, &c.Clients, &c.Services, &c.Reasons, &c.QTypes} {
+		*m = maps.Clone(*m)
+	}
+	c.Upstreams = maps.Clone(u.Upstreams)
+	for k, v := range c.Upstreams {
+		s := *v
+		c.Upstreams[k] = &s
+	}
+	return &c
+}
+
+// view returns buckets that can be read without holding the lock: only the
+// last one still changes, so only that one is copied
+func view(units []*unit) []*unit {
+	out := slices.Clone(units)
+	if n := len(out); n > 0 {
+		out[n-1] = out[n-1].clone()
+	}
+	return out
+}
+
+// trim keeps only the top n entries of every map (closed buckets)
+func (u *unit) trim(n int) {
+	u.Domains = topMap(u.Domains, n)
+	u.BlockedDomains = topMap(u.BlockedDomains, n)
+	u.Clients = topMap(u.Clients, n)
+}
+
+func topMap(m map[string]int64, n int) map[string]int64 {
+	if len(m) <= n {
+		return m
+	}
+	kv := sortedKV(m)
+	out := make(map[string]int64, n)
+	for _, e := range kv[:n] {
+		out[e.Name] = e.Count
+	}
+	return out
+}
+
+// KV is a name with a count
+type KV struct {
+	Name  string `json:"name"`
+	Count int64  `json:"count"`
+}
+
+func sortedKV(m map[string]int64) []KV {
+	kv := make([]KV, 0, len(m))
+	for k, v := range m {
+		kv = append(kv, KV{k, v})
+	}
+	sort.Slice(kv, func(i, j int) bool {
+		if kv[i].Count != kv[j].Count {
+			return kv[i].Count > kv[j].Count
+		}
+		return kv[i].Name < kv[j].Name
+	})
+	return kv
+}
+
+// RuntimeClient is a client seen by the DNS server
+type RuntimeClient struct {
+	IP       string    `json:"ip"`
+	Name     string    `json:"name,omitempty"`
+	ClientID string    `json:"client_id,omitempty"`
+	LastSeen time.Time `json:"last_seen"`
+	Queries  int64     `json:"queries"`
+	Blocked  int64     `json:"blocked"`
+}
+
+// Collector aggregates statistics and stores the query log
+type Collector struct {
+	mu        sync.Mutex
+	dir       string
+	enabled   bool
+	retention int // days
+	anonymize bool
+	hours     []*unit // oldest first; the last one is the current hour
+	days      []*unit // oldest first; the last one is today
+	clients   map[string]*RuntimeClient
+	dirty     bool
+
+	ql *queryLog
+
+	sumMu    sync.Mutex
+	sumCache map[string]cachedSummary
+
+	stop     chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+}
+
+type cachedSummary struct {
+	at time.Time
+	s  *Summary
+}
+
+// NewCollector creates a collector storing its files in dir
+func NewCollector(dir string, cfg *config.Config) *Collector {
+	c := &Collector{
+		dir:      dir,
+		clients:  make(map[string]*RuntimeClient),
+		sumCache: make(map[string]cachedSummary),
+		stop:     make(chan struct{}),
+	}
+	snap := cfg.Snapshot()
+	c.ql = newQueryLog(filepath.Join(dir, "querylog.jsonl"), snap.QueryLog.MaxEntries)
+	c.Apply(snap)
 	c.load()
-
-	// Load persisted query log
-	queryLog.loadFromDisk()
-
+	c.ql.load(filepath.Join(dir, "querylog.json"))
 	return c
 }
 
-// Start begins the stats collection goroutine
+// Apply updates the collector settings from a configuration snapshot
+func (c *Collector) Apply(snap *config.Config) {
+	c.mu.Lock()
+	c.enabled = snap.Stats.Enabled
+	c.retention = snap.Stats.RetentionDays
+	if c.retention <= 0 {
+		c.retention = 7
+	}
+	if c.retention > 365 {
+		c.retention = 365
+	}
+	c.anonymize = snap.QueryLog.AnonymizeClientIP
+	c.pruneLocked(time.Now())
+	c.mu.Unlock()
+
+	c.ql.mu.Lock()
+	c.ql.enabled = snap.QueryLog.Enabled
+	c.ql.resizeLocked(snap.QueryLog.MaxEntries)
+	c.ql.mu.Unlock()
+	c.invalidate()
+}
+
+// Start launches periodic persistence. The query log only grows by the new
+// entries; the statistics are written completely and therefore less often,
+// which is kind to memory cards.
 func (c *Collector) Start() {
-	go c.processLoop()
-	go c.saveLoop()
-	log.Println("[Stats] Collector started")
-}
-
-// Stop stops the collector
-func (c *Collector) Stop() {
-	close(c.done)
-	c.save()
-	queryLog.saveToDisk()
-	log.Println("[Stats] Collector stopped")
-}
-
-// RecordQuery records a DNS query
-func (c *Collector) RecordQuery(domain, qType, clientIP string, blocked bool, reason string, duration time.Duration) {
-	record := QueryRecord{
-		Domain:    domain,
-		Type:      qType,
-		ClientIP:  clientIP,
-		Blocked:   blocked,
-		Reason:    reason,
-		Duration:  duration,
-		Timestamp: time.Now(),
-	}
-
-	select {
-	case c.queryChan <- record:
-	default:
-		// Channel full, skip this record
-	}
-}
-
-// processLoop processes query records from the channel
-func (c *Collector) processLoop() {
-	for {
-		select {
-		case record := <-c.queryChan:
-			c.processRecord(record)
-		case <-c.done:
-			// Drain remaining records
-			for {
-				select {
-				case record := <-c.queryChan:
-					c.processRecord(record)
-				default:
-					return
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		t := time.NewTicker(5 * time.Minute)
+		defer t.Stop()
+		for n := 1; ; n++ {
+			select {
+			case <-c.stop:
+				return
+			case <-t.C:
+				c.ql.save()
+				if n%3 == 0 {
+					c.save()
 				}
 			}
 		}
-	}
+	}()
 }
 
-// processRecord handles a single query record
-func (c *Collector) processRecord(record QueryRecord) {
+// Stop persists everything
+func (c *Collector) Stop() {
+	c.stopOnce.Do(func() { close(c.stop) })
+	c.wg.Wait()
+	c.save()
+	c.ql.save()
+}
+
+// Record adds a query to the statistics and the query log
+func (c *Collector) Record(e Entry) {
+	if e.Time.IsZero() {
+		e.Time = time.Now()
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.stats.TotalQueries++
-	c.stats.LastQuery = record.Timestamp
-
-	// Reset hourly arrays at the start of a new day (must be BEFORE incrementing)
-	day := record.Timestamp.YearDay()
-	if c.stats.LastHourlyResetDay != 0 && day != c.stats.LastHourlyResetDay {
-		c.stats.HourlyQueries = [24]int64{}
-		c.stats.HourlyBlocked = [24]int64{}
-	}
-	c.stats.LastHourlyResetDay = day
-
-	hour := record.Timestamp.Hour()
-	c.stats.HourlyQueries[hour]++
-
-	if record.Blocked {
-		c.stats.BlockedQueries++
-		c.stats.HourlyBlocked[hour]++
-		c.stats.TopBlockedDomains[record.Domain]++
-	}
-
-	if record.Reason == "cached" || record.Reason == "stale_cache" {
-		c.stats.CachedQueries++
-	}
-	if record.Reason == "rate_limited" {
-		c.stats.RateLimitedQueries++
-	}
-
-	c.stats.TopQueriedDomains[record.Domain]++
-	c.stats.TopClients[record.ClientIP]++
-	c.stats.QueryTypes[record.Type]++
-
-	// Update average time
-	durationMs := float64(record.Duration.Microseconds()) / 1000.0
-	c.stats.AverageTime = (c.stats.AverageTime*float64(c.stats.TotalQueries-1) + durationMs) / float64(c.stats.TotalQueries)
-
-	// Add to query log
-	queryLog.Add(QueryLogEntry{
-		Domain:    record.Domain,
-		Type:      record.Type,
-		ClientIP:  record.ClientIP,
-		Blocked:   record.Blocked,
-		Reason:    record.Reason,
-		Duration:  record.Duration.String(),
-		Timestamp: record.Timestamp,
-	})
-
-	// Trim maps if too large
-	if len(c.stats.TopBlockedDomains) > 1000 {
-		c.trimMap(c.stats.TopBlockedDomains, 500)
-	}
-	if len(c.stats.TopQueriedDomains) > 1000 {
-		c.trimMap(c.stats.TopQueriedDomains, 500)
-	}
-	if len(c.stats.TopClients) > 500 {
-		c.trimMap(c.stats.TopClients, 250)
-	}
-}
-
-// trimMap keeps only the top N entries by count
-func (c *Collector) trimMap(m map[string]int64, keepN int) {
-	if len(m) <= keepN {
-		return
-	}
-
-	type entry struct {
-		key   string
-		count int64
-	}
-
-	entries := make([]entry, 0, len(m))
-	for k, v := range m {
-		entries = append(entries, entry{k, v})
-	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].count > entries[j].count
-	})
-
-	// Remove excess entries
-	for i := keepN; i < len(entries); i++ {
-		delete(m, entries[i].key)
-	}
-}
-
-// saveLoop periodically saves stats to disk
-func (c *Collector) saveLoop() {
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			c.save()
-			queryLog.saveToDisk()
-		case <-c.done:
-			return
+	if c.anonymize {
+		if ip := net.ParseIP(e.Client); ip != nil {
+			e.Client = netutil.AnonymizeIP(ip).String()
 		}
 	}
-}
-
-// save persists stats to disk
-func (c *Collector) save() {
-	c.mu.RLock()
-	data, err := json.MarshalIndent(c.stats, "", "  ")
-	c.mu.RUnlock()
-
-	if err != nil {
-		log.Printf("[Stats] Error marshaling stats: %v", err)
-		return
+	key := e.device()
+	stranger := e.Reason == ReasonOutside // not a device of this network
+	if key != "" && !stranger {
+		rc := c.clients[key]
+		if rc == nil {
+			if len(c.clients) >= maxClients {
+				c.evictClientLocked()
+			}
+			rc = &RuntimeClient{IP: e.Client, ClientID: e.ClientID}
+			c.clients[key] = rc
+		}
+		rc.IP = e.Client // devices with a ClientID move between networks
+		rc.LastSeen = e.Time
+		rc.Queries++
+		if e.Status == StatusBlocked {
+			rc.Blocked++
+		}
+		if e.ClientName != "" {
+			rc.Name = e.ClientName
+		}
 	}
-
-	path := filepath.Join(c.dataDir, "config", "stats.json")
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		log.Printf("[Stats] Error creating stats directory: %v", err)
-		return
-	}
-
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		log.Printf("[Stats] Error saving stats: %v", err)
-	}
-}
-
-// load reads stats from disk
-func (c *Collector) load() {
-	path := filepath.Join(c.dataDir, "config", "stats.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return // No previous stats
-	}
-
-	var stats Statistics
-	if err := json.Unmarshal(data, &stats); err != nil {
-		log.Printf("[Stats] Error loading stats: %v", err)
-		return
-	}
-
-	// Ensure maps are initialized
-	if stats.TopBlockedDomains == nil {
-		stats.TopBlockedDomains = make(map[string]int64)
-	}
-	if stats.TopQueriedDomains == nil {
-		stats.TopQueriedDomains = make(map[string]int64)
-	}
-	if stats.TopClients == nil {
-		stats.TopClients = make(map[string]int64)
-	}
-	if stats.QueryTypes == nil {
-		stats.QueryTypes = make(map[string]int64)
-	}
-
-	c.stats = &stats
-	log.Printf("[Stats] Loaded previous stats: %d total queries", stats.TotalQueries)
-}
-
-// GetStats returns a copy of the current statistics
-func (c *Collector) GetStats() Statistics {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	// Return a copy
-	s := *c.stats
-	s.TopBlockedDomains = copyMapInt64(c.stats.TopBlockedDomains)
-	s.TopQueriedDomains = copyMapInt64(c.stats.TopQueriedDomains)
-	s.TopClients = copyMapInt64(c.stats.TopClients)
-	s.QueryTypes = copyMapInt64(c.stats.QueryTypes)
-	return s
-}
-
-// Reset clears all statistics (counters, charts, top tables)
-// Does NOT clear the query log — use ClearQueryLog() for that
-func (c *Collector) Reset() {
-	c.mu.Lock()
-	c.stats = &Statistics{
-		TopBlockedDomains: make(map[string]int64),
-		TopQueriedDomains: make(map[string]int64),
-		TopClients:        make(map[string]int64),
-		QueryTypes:        make(map[string]int64),
-		StartTime:         time.Now(),
+	if c.enabled && !stranger {
+		h, d := c.currentUnitsLocked(e.Time)
+		h.add(&e)
+		d.add(&e)
+		c.dirty = true
 	}
 	c.mu.Unlock()
 
-	// save() acquires RLock internally — must be called AFTER releasing the write lock
-	// to avoid deadlock (RWMutex is not re-entrant in Go)
+	c.ql.mu.RLock()
+	enabled := c.ql.enabled
+	c.ql.mu.RUnlock()
+	if enabled {
+		c.ql.add(e)
+	}
+}
+
+func (c *Collector) evictClientLocked() {
+	var oldestKey string
+	var oldest time.Time
+	for k, rc := range c.clients {
+		if oldestKey == "" || rc.LastSeen.Before(oldest) {
+			oldestKey, oldest = k, rc.LastSeen
+		}
+	}
+	delete(c.clients, oldestKey)
+}
+
+// hourStart returns the beginning of the local hour. It does not use
+// time.Date, which cannot tell the two equal hours apart when the clock is
+// set back in autumn.
+func hourStart(t time.Time) int64 {
+	_, offset := t.Local().Zone()
+	local := t.Unix() + int64(offset)
+	return local - local%3600 - int64(offset)
+}
+
+func dayStart(t time.Time) int64 {
+	t = t.Local()
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.Local).Unix()
+}
+
+// currentUnitsLocked returns the buckets for t, rolling over as needed
+func (c *Collector) currentUnitsLocked(t time.Time) (*unit, *unit) {
+	hs, ds := hourStart(t), dayStart(t)
+	c.dropFutureLocked(t)
+	if n := len(c.hours); n == 0 || c.hours[n-1].Start < hs {
+		if n > 0 {
+			c.hours[n-1].trim(hourUnitTop)
+		}
+		c.hours = append(c.hours, newUnit(hs))
+		c.pruneLocked(t)
+	}
+	if n := len(c.days); n == 0 || c.days[n-1].Start < ds {
+		if n > 0 {
+			c.days[n-1].trim(dayUnitTop)
+		}
+		c.days = append(c.days, newUnit(ds))
+		c.pruneLocked(t)
+	}
+	h := c.hours[len(c.hours)-1]
+	d := c.days[len(c.days)-1]
+	// Clock moved backwards: account to the latest bucket
+	return h, d
+}
+
+// dropFutureLocked removes buckets that were created while the clock of the
+// computer was wrong; they would swallow all queries until that time comes
+func (c *Collector) dropFutureLocked(now time.Time) {
+	limit := now.Add(2 * time.Hour).Unix() // small corrections are normal
+	for _, units := range []*[]*unit{&c.hours, &c.days} {
+		n := len(*units)
+		for n > 0 && (*units)[n-1].Start > limit {
+			n--
+		}
+		if n < len(*units) {
+			*units = (*units)[:n]
+			if n > 0 { // changes again, see view
+				(*units)[n-1] = (*units)[n-1].clone()
+			}
+		}
+	}
+}
+
+// pruneLocked drops buckets outside the retention window. Two days of hours
+// are kept to compare the last 24 hours with the day before.
+func (c *Collector) pruneLocked(now time.Time) {
+	minHour := hourStart(now.Add(-49 * time.Hour))
+	i := 0
+	for i < len(c.hours) && c.hours[i].Start < minHour {
+		i++
+	}
+	c.hours = c.hours[i:]
+
+	minDay := dayStart(now.AddDate(0, 0, -(c.retention - 1)))
+	j := 0
+	for j < len(c.days) && c.days[j].Start < minDay {
+		j++
+	}
+	c.days = c.days[j:]
+}
+
+// Reset clears all statistics (the query log is kept)
+func (c *Collector) Reset() {
+	c.mu.Lock()
+	c.hours, c.days = nil, nil
+	c.clients = make(map[string]*RuntimeClient)
+	c.dirty = true
+	c.mu.Unlock()
+	c.invalidate()
 	c.save()
 }
 
-// GetQueryLog returns recent query log entries
-func GetQueryLog(limit int) []QueryLogEntry {
-	return queryLog.GetRecent(limit)
+// ClearQueryLog removes all query log entries
+func (c *Collector) ClearQueryLog() {
+	c.ql.clear()
+	c.ql.save()
 }
 
-// SearchQueryLog returns filtered/paginated query log entries
-func SearchQueryLog(search, filter string, offset, limit int) ([]QueryLogEntry, int) {
-	return queryLog.Search(search, filter, offset, limit)
-}
+// QueryLog searches the query log
+func (c *Collector) QueryLog(f Filter) Page { return c.ql.search(f) }
 
-// Add adds an entry to the query log
-func (ql *QueryLog) Add(entry QueryLogEntry) {
-	ql.mu.Lock()
-	defer ql.mu.Unlock()
+// QueryLogEntry returns one entry by ID
+func (c *Collector) QueryLogEntry(id uint64) (Entry, bool) { return c.ql.get(id) }
 
-	ql.entries = append(ql.entries, entry)
-	if len(ql.entries) > ql.maxSize {
-		ql.entries = ql.entries[len(ql.entries)-ql.maxSize:]
+// QueryLogAll returns all entries matching f, oldest first
+func (c *Collector) QueryLogAll(f Filter) []Entry { return c.ql.all(f) }
+
+// RuntimeClients returns the clients seen recently, most active first
+func (c *Collector) RuntimeClients() []RuntimeClient {
+	c.mu.Lock()
+	out := make([]RuntimeClient, 0, len(c.clients))
+	for _, rc := range c.clients {
+		out = append(out, *rc)
 	}
-	ql.dirty = true
+	c.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].LastSeen.After(out[j].LastSeen) })
+	return out
 }
 
-// GetRecent returns the most recent entries
-func (ql *QueryLog) GetRecent(limit int) []QueryLogEntry {
-	ql.mu.RLock()
-	defer ql.mu.RUnlock()
-
-	if limit <= 0 || limit > len(ql.entries) {
-		limit = len(ql.entries)
+// LastSeen returns when one of the addresses (nil: anybody) last sent a query
+func (c *Collector) LastSeen(ips map[string]bool) time.Time {
+	var last time.Time
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, rc := range c.clients {
+		if (ips == nil || ips[rc.IP]) && rc.LastSeen.After(last) {
+			last = rc.LastSeen
+		}
 	}
-
-	start := len(ql.entries) - limit
-	result := make([]QueryLogEntry, limit)
-	copy(result, ql.entries[start:])
-
-	// Reverse to get newest first
-	for i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {
-		result[i], result[j] = result[j], result[i]
-	}
-
-	return result
+	return last
 }
 
-// Search returns query log entries matching the search term, with pagination
-func (ql *QueryLog) Search(search string, filter string, offset, limit int) ([]QueryLogEntry, int) {
-	ql.mu.RLock()
-	defer ql.mu.RUnlock()
+// ---------------------------------------------------------------------
+// Summary
+// ---------------------------------------------------------------------
 
-	search = strings.ToLower(search)
-	var matched []QueryLogEntry
+// Point is one value of a time series
+type Point struct {
+	Time    int64 `json:"t"`
+	Total   int64 `json:"total"`
+	Blocked int64 `json:"blocked"`
+}
 
-	// Iterate in reverse (newest first)
-	for i := len(ql.entries) - 1; i >= 0; i-- {
-		e := ql.entries[i]
+// UpstreamSummary describes the traffic of one upstream
+type UpstreamSummary struct {
+	Address string  `json:"address"`
+	Count   int64   `json:"count"`
+	Errors  int64   `json:"errors"`
+	AvgMs   float64 `json:"avg_ms"`
+}
 
-		// Apply blocked/allowed filter
-		switch filter {
-		case "blocked":
-			if !e.Blocked {
-				continue
-			}
-		case "allowed":
-			if e.Blocked {
-				continue
+// Summary is the statistics of a period
+type Summary struct {
+	Period         string            `json:"period"`
+	Enabled        bool              `json:"enabled"`
+	RetentionDays  int               `json:"retention_days"`
+	Total          int64             `json:"total"`
+	Blocked        int64             `json:"blocked"`
+	BlockedPercent float64           `json:"blocked_percent"`
+	SafeBrowsing   int64             `json:"safebrowsing"`
+	Parental       int64             `json:"parental"`
+	SafeSearch     int64             `json:"safesearch"`
+	Rewritten      int64             `json:"rewritten"`
+	Cached         int64             `json:"cached"`
+	Errors         int64             `json:"errors"`
+	Refused        int64             `json:"refused"`
+	AvgTimeMs      float64           `json:"avg_time_ms"`
+	Series         []Point           `json:"series"`
+	TopDomains     []KV              `json:"top_domains"`
+	TopBlocked     []KV              `json:"top_blocked"`
+	TopClients     []KV              `json:"top_clients"`
+	TopServices    []KV              `json:"top_services"`
+	Reasons        []KV              `json:"reasons"`
+	QTypes         []KV              `json:"qtypes"`
+	Upstreams      []UpstreamSummary `json:"upstreams"`
+	Previous       *Totals           `json:"previous,omitempty"`
+}
+
+// Totals are the key figures of the preceding period of the same length. They
+// are only available when statistics were collected during all of it.
+type Totals struct {
+	Total     int64   `json:"total"`
+	Blocked   int64   `json:"blocked"`
+	AvgTimeMs float64 `json:"avg_time_ms"`
+}
+
+// previousTotals sums the buckets between from and to. The bucket that starts
+// at last counts only by share, because the current period includes a bucket
+// that has just begun as well.
+func previousTotals(units []*unit, from, to, last int64, share float64) *Totals {
+	var total, blocked, timeSum, timeCount float64
+	for _, u := range units {
+		if u.Start < from || u.Start >= to {
+			continue
+		}
+		f := 1.0
+		if u.Start >= last {
+			f = share
+		}
+		total += float64(u.Total) * f
+		blocked += float64(u.Blocked) * f
+		timeSum += u.TimeSumMs * f
+		timeCount += float64(u.TimeCount) * f
+	}
+	t := &Totals{Total: int64(math.Round(total)), Blocked: int64(math.Round(blocked))}
+	if timeCount > 0 {
+		t.AvgTimeMs = timeSum / timeCount
+	}
+	return t
+}
+
+// Periods supported by Summary
+var Periods = map[string]int{"24h": 0, "7d": 7, "30d": 30, "90d": 90}
+
+func (c *Collector) invalidate() {
+	c.sumMu.Lock()
+	c.sumCache = make(map[string]cachedSummary)
+	c.sumMu.Unlock()
+}
+
+// Summary returns statistics for a period ("24h", "7d", "30d", "90d")
+func (c *Collector) Summary(period string, top int) *Summary {
+	if _, ok := Periods[period]; !ok {
+		period = "24h"
+	}
+	if top <= 0 || top > 100 {
+		top = 10
+	}
+	key := period + "/" + strconv.Itoa(top)
+	c.sumMu.Lock()
+	if cs, ok := c.sumCache[key]; ok && time.Since(cs.at) < 3*time.Second {
+		c.sumMu.Unlock()
+		return cs.s
+	}
+	c.sumMu.Unlock()
+
+	s := c.computeSummary(period, top)
+
+	c.sumMu.Lock()
+	c.sumCache[key] = cachedSummary{at: time.Now(), s: s}
+	c.sumMu.Unlock()
+	return s
+}
+
+func (c *Collector) computeSummary(period string, top int) *Summary {
+	now := time.Now()
+	c.mu.Lock()
+	s := &Summary{Period: period, Enabled: c.enabled, RetentionDays: c.retention}
+	hours, days, since := view(c.hours), view(c.days), c.sinceLocked()
+	c.mu.Unlock()
+
+	var units []*unit
+	if period == "24h" {
+		first := hourStart(now) - 23*3600
+		byStart := map[int64]*unit{}
+		for _, u := range hours {
+			if u.Start >= first {
+				units = append(units, u)
+				byStart[u.Start] = u
 			}
 		}
-
-		// Apply search filter
-		if search != "" {
-			if !strings.Contains(strings.ToLower(e.Domain), search) &&
-				!strings.Contains(strings.ToLower(e.ClientIP), search) &&
-				!strings.Contains(strings.ToLower(e.Reason), search) {
-				continue
+		for i := 0; i < 24; i++ {
+			ts := first + int64(i)*3600
+			p := Point{Time: ts}
+			if u := byStart[ts]; u != nil {
+				p.Total, p.Blocked = u.Total, u.Blocked
+			}
+			s.Series = append(s.Series, p)
+		}
+		if from := first - 24*3600; since <= from {
+			share := float64(now.Unix()-hourStart(now)) / 3600
+			s.Previous = previousTotals(hours, from, first, first-3600, share)
+		}
+	} else {
+		length := min(Periods[period], s.RetentionDays)
+		today := time.Unix(dayStart(now), 0)
+		first := dayStart(today.AddDate(0, 0, -(length - 1)))
+		byStart := map[int64]*unit{}
+		for _, u := range days {
+			if u.Start >= first {
+				units = append(units, u)
+				byStart[u.Start] = u
 			}
 		}
-
-		matched = append(matched, e)
+		for i := length - 1; i >= 0; i-- {
+			ts := dayStart(today.AddDate(0, 0, -i))
+			p := Point{Time: ts}
+			if u := byStart[ts]; u != nil {
+				p.Total, p.Blocked = u.Total, u.Blocked
+			}
+			s.Series = append(s.Series, p)
+		}
+		if from := dayStart(time.Unix(first, 0).AddDate(0, 0, -length)); since <= from {
+			share := math.Min(1, float64(now.Unix()-today.Unix())/86400)
+			s.Previous = previousTotals(days, from, first, dayStart(time.Unix(first, 0).AddDate(0, 0, -1)), share)
+		}
 	}
 
-	total := len(matched)
-
-	// Apply pagination
-	if offset >= total {
-		return []QueryLogEntry{}, total
+	domains, blocked, clients := map[string]int64{}, map[string]int64{}, map[string]int64{}
+	services, reasons, qtypes := map[string]int64{}, map[string]int64{}, map[string]int64{}
+	ups := map[string]*upstreamStat{}
+	var timeSum float64
+	var timeCount int64
+	for _, u := range units {
+		s.Total += u.Total
+		s.Blocked += u.Blocked
+		s.SafeBrowsing += u.SafeBrowsing
+		s.Parental += u.Parental
+		s.SafeSearch += u.SafeSearch
+		s.Rewritten += u.Rewritten
+		s.Cached += u.Cached
+		s.Errors += u.Errors
+		s.Refused += u.Refused
+		timeSum += u.TimeSumMs
+		timeCount += u.TimeCount
+		merge(domains, u.Domains)
+		merge(blocked, u.BlockedDomains)
+		merge(clients, u.Clients)
+		merge(services, u.Services)
+		merge(reasons, u.Reasons)
+		merge(qtypes, u.QTypes)
+		for k, v := range u.Upstreams {
+			a := ups[k]
+			if a == nil {
+				a = &upstreamStat{}
+				ups[k] = a
+			}
+			a.Count += v.Count
+			a.Errors += v.Errors
+			a.TimeSumMs += v.TimeSumMs
+		}
 	}
-	end := offset + limit
-	if end > total {
-		end = total
+	if s.Total > 0 {
+		s.BlockedPercent = float64(s.Blocked) * 100 / float64(s.Total)
 	}
-
-	return matched[offset:end], total
+	if timeCount > 0 {
+		s.AvgTimeMs = timeSum / float64(timeCount)
+	}
+	s.TopDomains = topN(domains, top)
+	s.TopBlocked = topN(blocked, top)
+	s.TopClients = topN(clients, top)
+	s.TopServices = topN(services, top)
+	s.Reasons = topN(reasons, 20)
+	s.QTypes = topN(qtypes, 20)
+	for k, v := range ups {
+		us := UpstreamSummary{Address: k, Count: v.Count, Errors: v.Errors}
+		if v.Count > 0 {
+			us.AvgMs = v.TimeSumMs / float64(v.Count)
+		}
+		s.Upstreams = append(s.Upstreams, us)
+	}
+	sort.Slice(s.Upstreams, func(i, j int) bool { return s.Upstreams[i].Count > s.Upstreams[j].Count })
+	if s.Upstreams == nil {
+		s.Upstreams = []UpstreamSummary{}
+	}
+	return s
 }
 
-// Clear removes all query log entries
-func (ql *QueryLog) Clear() {
-	ql.mu.Lock()
-	defer ql.mu.Unlock()
-	ql.entries = make([]QueryLogEntry, 0, 1000)
-	ql.dirty = true
+// sinceLocked returns the start of the oldest bucket (now if there is none)
+func (c *Collector) sinceLocked() int64 {
+	since := time.Now().Unix()
+	if len(c.hours) > 0 {
+		since = min(since, c.hours[0].Start)
+	}
+	if len(c.days) > 0 {
+		since = min(since, c.days[0].Start)
+	}
+	return since
 }
 
-// saveToDisk persists the query log to a JSON file
-func (ql *QueryLog) saveToDisk() {
-	ql.mu.RLock()
-	if !ql.dirty {
-		ql.mu.RUnlock()
-		return
-	}
-
-	// Save last 1000 entries to disk (keep file size reasonable)
-	saveCount := len(ql.entries)
-	if saveCount > 1000 {
-		saveCount = 1000
-	}
-	toSave := make([]QueryLogEntry, saveCount)
-	copy(toSave, ql.entries[len(ql.entries)-saveCount:])
-	ql.mu.RUnlock()
-
-	data, err := json.Marshal(toSave)
-	if err != nil {
-		log.Printf("[Stats] Error marshaling query log: %v", err)
-		return
-	}
-
-	path := filepath.Join(ql.dataDir, "config", "querylog.json")
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		log.Printf("[Stats] Error creating querylog directory: %v", err)
-		return
-	}
-
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		log.Printf("[Stats] Error saving query log: %v", err)
-		return
-	}
-
-	ql.mu.Lock()
-	ql.dirty = false
-	ql.mu.Unlock()
-}
-
-// loadFromDisk loads the query log from disk
-func (ql *QueryLog) loadFromDisk() {
-	if ql.dataDir == "" {
-		return
-	}
-
-	path := filepath.Join(ql.dataDir, "config", "querylog.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return // No previous query log
-	}
-
-	var entries []QueryLogEntry
-	if err := json.Unmarshal(data, &entries); err != nil {
-		log.Printf("[Stats] Error loading query log: %v", err)
-		return
-	}
-
-	ql.mu.Lock()
-	ql.entries = entries
-	ql.mu.Unlock()
-
-	log.Printf("[Stats] Loaded %d query log entries from disk", len(entries))
-}
-
-// ClearQueryLog clears only the query log, without resetting stats
-func ClearQueryLog() {
-	queryLog.Clear()
-	queryLog.saveToDisk()
-}
-
-func copyMapInt64(src map[string]int64) map[string]int64 {
-	dst := make(map[string]int64, len(src))
+func merge(dst, src map[string]int64) {
 	for k, v := range src {
-		dst[k] = v
+		dst[k] += v
 	}
-	return dst
+}
+
+func topN(m map[string]int64, n int) []KV {
+	kv := sortedKV(m)
+	if len(kv) > n {
+		kv = kv[:n]
+	}
+	return kv
+}
+
+// ---------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------
+
+type persisted struct {
+	Version int              `json:"version"`
+	Hours   []*unit          `json:"hours"`
+	Days    []*unit          `json:"days"`
+	Clients []*RuntimeClient `json:"clients,omitempty"`
+}
+
+func (c *Collector) path() string { return filepath.Join(c.dir, "stats.json") }
+
+func (c *Collector) save() {
+	c.mu.Lock()
+	if !c.dirty {
+		c.mu.Unlock()
+		return
+	}
+	// Queries must not wait until everything is encoded
+	p := persisted{Version: statsVersion, Hours: view(c.hours), Days: view(c.days)}
+	for _, rc := range c.clients {
+		client := *rc
+		p.Clients = append(p.Clients, &client)
+	}
+	c.dirty = false
+	c.mu.Unlock()
+	data, err := json.Marshal(p)
+	if err != nil {
+		return
+	}
+	if err := config.WriteFileAtomic(c.path(), data, 0600); err != nil {
+		log.Printf("[Stats] Failed to save statistics: %v", err)
+		c.mu.Lock()
+		c.dirty = true
+		c.mu.Unlock()
+	}
+}
+
+func (c *Collector) load() {
+	data, err := os.ReadFile(c.path())
+	if err != nil {
+		return
+	}
+	var p persisted
+	if err := json.Unmarshal(data, &p); err != nil || p.Version != statsVersion {
+		// Statistics of 1.x are not compatible: keep a copy and start fresh
+		_ = os.Rename(c.path(), c.path()+".v1")
+		log.Printf("[Stats] Old statistics format archived as stats.json.v1")
+		return
+	}
+	c.mu.Lock()
+	c.hours, c.days = withoutNil(p.Hours), withoutNil(p.Days)
+	for _, rc := range p.Clients {
+		if rc == nil {
+			continue
+		}
+		key := rc.IP
+		if rc.ClientID != "" {
+			key = rc.ClientID
+		}
+		c.clients[key] = rc
+	}
+	c.pruneLocked(time.Now())
+	c.mu.Unlock()
+}
+
+// withoutNil protects against damaged files
+func withoutNil(units []*unit) []*unit {
+	return slices.DeleteFunc(units, func(u *unit) bool { return u == nil })
+}
+
+// Export returns the raw statistics
+func (c *Collector) Export() []byte {
+	c.mu.Lock()
+	p := persisted{Version: statsVersion, Hours: view(c.hours), Days: view(c.days)}
+	c.mu.Unlock()
+	data, _ := json.MarshalIndent(p, "", "  ")
+	return data
 }

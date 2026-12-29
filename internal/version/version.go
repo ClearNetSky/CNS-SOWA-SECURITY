@@ -3,4 +3,4 @@
 package version
 
 // Version is the current S.O.W.A Security release.
-const Version = "1.5.0"
+const Version = "2.0.0"

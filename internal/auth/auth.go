@@ -1,516 +1,584 @@
+// Package auth manages the administrator account and login sessions.
+//
+// Session tokens are random 256-bit values. Only their SHA-256 hashes are
+// kept in memory and on disk, so a leaked sessions.json cannot be used to
+// log in, and the UI can list and revoke sessions without ever seeing a
+// token.
 package auth
 
 import (
-	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/ClearNetSky/CNS-SOWA-SECURITY/internal/config"
 )
 
 const (
-	// maxLoginFailures is the number of failed attempts per IP before lockout
-	maxLoginFailures = 5
-	// loginLockDuration is how long an IP stays locked out
+	maxLoginFailures  = 5
 	loginLockDuration = 15 * time.Minute
-	// minPasswordLength is the minimum accepted admin password length
-	minPasswordLength = 8
-
-	// PBKDF2 parameters for password hashing
-	pbkdf2Iterations = 150000
-	pbkdf2KeyLen     = 32
-	// legacySalt was used by the old unsalted SHA-256 scheme; kept only
-	// to verify (and transparently upgrade) pre-1.5.0 password hashes
-	legacySalt = "sowa_security_salt_2024"
+	// MinPasswordLength is the minimum accepted password length
+	MinPasswordLength = 8
+	maxPasswordBytes  = 1024
+	pbkdf2KeyLen      = 32
+	// Checking a password is expensive on purpose. More logins than this at the
+	// same time are not an administrator.
+	maxWaitingLogins = 8
+	legacySalt       = "sowa_security_salt_2024" // pre-1.5 unsalted SHA-256 scheme
+	touchInterval    = 5 * time.Minute
 )
 
-// Manager handles authentication and session management
-type Manager struct {
-	cfg      *config.Config
-	sessions map[string]*Session
-	failed   map[string]*loginAttempts
-	mu       sync.RWMutex
+// pbkdf2Iterations is the OWASP recommendation for PBKDF2-SHA512. It is as
+// strong as SHA-256 with 600,000 rounds, but signing in takes a third of the
+// time, which matters on a Raspberry Pi. (A variable for quick tests.)
+var pbkdf2Iterations = 210_000
+
+// Errors returned to the API
+var (
+	ErrNotConfigured   = errors.New("the administrator account is not set up yet")
+	ErrAlreadySetUp    = errors.New("the administrator account already exists")
+	ErrInvalidLogin    = errors.New("wrong username or password")
+	ErrWrongPassword   = errors.New("the current password is incorrect")
+	ErrWeakPassword    = fmt.Errorf("the password must be at least %d characters long", MinPasswordLength)
+	ErrLongPassword    = fmt.Errorf("the password must not be longer than %d bytes", maxPasswordBytes)
+	ErrBusy            = errors.New("too many sign-ins at the same time, try again in a moment")
+	ErrInvalidUsername = errors.New("the username may contain letters, digits, '.', '-' and '_' (1–32 characters)")
+)
+
+// LockedError means too many failed logins from an address
+type LockedError struct{ Remaining time.Duration }
+
+func (e *LockedError) Error() string {
+	return fmt.Sprintf("too many failed attempts, try again in %s", e.Remaining.Round(time.Second))
 }
 
-// loginAttempts tracks failed logins per client IP for brute-force protection
-type loginAttempts struct {
-	failures    int
-	lockedUntil time.Time
-	lastFailure time.Time
-}
-
-// Session represents an authenticated session
-type Session struct {
-	Token     string    `json:"token"`
+// session is stored by token hash
+type session struct {
+	ID        string    `json:"id"`
+	TokenHash string    `json:"token_hash"`
 	Username  string    `json:"username"`
-	CreatedAt time.Time `json:"created_at"`
-	ExpiresAt time.Time `json:"expires_at"`
+	Created   time.Time `json:"created"`
+	LastSeen  time.Time `json:"last_seen"`
+	Expires   time.Time `json:"expires"`
 	IP        string    `json:"ip"`
 	UserAgent string    `json:"user_agent"`
 }
 
-// LoginRequest represents login credentials
-type LoginRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+// SessionInfo describes a session for the UI (never contains the token)
+type SessionInfo struct {
+	ID        string    `json:"id"`
+	Created   time.Time `json:"created"`
+	LastSeen  time.Time `json:"last_seen"`
+	Expires   time.Time `json:"expires"`
+	IP        string    `json:"ip"`
+	UserAgent string    `json:"user_agent"`
+	Current   bool      `json:"current"`
 }
 
-// LoginResponse is returned on successful login
-type LoginResponse struct {
-	Token     string `json:"token"`
-	ExpiresAt int64  `json:"expires_at"`
+type attempts struct {
+	failures    int
+	lockedUntil time.Time
+	last        time.Time
 }
 
-// New creates a new auth manager
+// Manager handles the admin account and sessions
+type Manager struct {
+	cfg  *config.Config
+	path string
+
+	mu       sync.Mutex
+	sessions map[string]*session // by token hash
+	failed   map[string]*attempts
+	dirty    bool
+	saving   sync.Mutex // one after the other, so that the newest state stays
+
+	waiting  chan struct{} // logins in progress, including those that wait
+	checking sync.Mutex    // held while a password is checked
+
+	stop chan struct{}
+	once sync.Once
+}
+
+// New creates the manager and restores persisted sessions
 func New(cfg *config.Config) *Manager {
 	m := &Manager{
 		cfg:      cfg,
-		sessions: make(map[string]*Session),
-		failed:   make(map[string]*loginAttempts),
+		path:     filepath.Join(config.GetConfigDir(), "sessions.json"),
+		sessions: map[string]*session{},
+		failed:   map[string]*attempts{},
+		waiting:  make(chan struct{}, maxWaitingLogins),
+		stop:     make(chan struct{}),
 	}
-
-	// Restore sessions persisted by a previous run so a server restart
-	// does not log every admin out
-	m.loadSessions()
-
-	// Start session cleanup
-	go m.cleanupLoop()
-
+	m.load()
+	go m.loop()
 	return m
 }
 
-// IsConfigured checks if authentication is set up (password hash exists)
+// Stop persists sessions and stops background work
+func (m *Manager) Stop() {
+	m.once.Do(func() { close(m.stop) })
+	m.save(true)
+}
+
+func (m *Manager) creds() (user, hash string) {
+	m.cfg.Read(func(c *config.Config) { user, hash = c.Auth.Username, c.Auth.PasswordHash })
+	return
+}
+
+// IsConfigured reports whether an admin password has been set
 func (m *Manager) IsConfigured() bool {
-	return m.cfg.Auth.PasswordHash != ""
+	_, h := m.creds()
+	return h != ""
 }
 
-// SetupPassword sets the initial admin password
-func (m *Manager) SetupPassword(username, password string) error {
-	if password == "" {
-		return fmt.Errorf("password cannot be empty")
-	}
-	if len(password) < minPasswordLength {
-		return fmt.Errorf("password must be at least %d characters", minPasswordLength)
-	}
-
-	hash := hashPassword(password)
-	return m.cfg.Update(func(cfg *config.Config) {
-		cfg.Auth.Username = username
-		cfg.Auth.PasswordHash = hash
-	})
+// Username returns the admin user name
+func (m *Manager) Username() string {
+	u, _ := m.creds()
+	return u
 }
 
-// Login validates credentials and creates a session
-func (m *Manager) Login(username, password string, ip, userAgent string) (*LoginResponse, error) {
-	if !m.IsConfigured() {
-		return nil, fmt.Errorf("authentication not configured - run setup first")
+// ValidUsername checks a user name
+func ValidUsername(u string) bool {
+	if len(u) == 0 || len(u) > 32 {
+		return false
 	}
-
-	// Brute-force protection: reject while the IP is locked out
-	if locked, remaining := m.isLockedOut(ip); locked {
-		log.Printf("[Auth] Login blocked for %s: too many failed attempts (retry in %s)", ip, remaining.Round(time.Second))
-		return nil, fmt.Errorf("too many failed attempts, try again in %s", remaining.Round(time.Second))
-	}
-
-	userOK := subtle.ConstantTimeCompare([]byte(username), []byte(m.cfg.Auth.Username)) == 1
-	passOK := verifyPassword(password, m.cfg.Auth.PasswordHash)
-	if !userOK || !passOK {
-		m.recordFailure(ip)
-		log.Printf("[Auth] Failed login attempt for user '%s' from %s", username, ip)
-		return nil, fmt.Errorf("invalid credentials")
-	}
-
-	m.clearFailures(ip)
-
-	// Transparently upgrade pre-1.5.0 unsalted hashes to PBKDF2
-	if isLegacyHash(m.cfg.Auth.PasswordHash) {
-		newHash := hashPassword(password)
-		if err := m.cfg.Update(func(cfg *config.Config) {
-			cfg.Auth.PasswordHash = newHash
-		}); err == nil {
-			log.Printf("[Auth] Password hash upgraded to PBKDF2 for user '%s'", username)
+	for _, r := range u {
+		if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '_') {
+			return false
 		}
 	}
-
-	// Create session
-	token := generateToken()
-	ttl := time.Duration(m.cfg.Auth.SessionTTL) * time.Hour
-	if ttl <= 0 {
-		ttl = 720 * time.Hour // 30 days default
-	}
-
-	session := &Session{
-		Token:     token,
-		Username:  username,
-		CreatedAt: time.Now(),
-		ExpiresAt: time.Now().Add(ttl),
-		IP:        ip,
-		UserAgent: userAgent,
-	}
-
-	m.mu.Lock()
-	m.sessions[token] = session
-	m.mu.Unlock()
-	m.saveSessions()
-
-	log.Printf("[Auth] User '%s' logged in from %s", username, ip)
-
-	return &LoginResponse{
-		Token:     token,
-		ExpiresAt: session.ExpiresAt.Unix(),
-	}, nil
+	return true
 }
 
-// isLockedOut reports whether an IP is currently locked out and for how long
-func (m *Manager) isLockedOut(ip string) (bool, time.Duration) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if a, ok := m.failed[ip]; ok && time.Now().Before(a.lockedUntil) {
-		return true, time.Until(a.lockedUntil)
+// Setup creates the admin account (first run only)
+func (m *Manager) Setup(username, password string) error {
+	if m.IsConfigured() {
+		return ErrAlreadySetUp
 	}
-	return false, 0
-}
-
-// recordFailure registers a failed login and locks the IP after too many
-func (m *Manager) recordFailure(ip string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	a, ok := m.failed[ip]
-	if !ok {
-		a = &loginAttempts{}
-		m.failed[ip] = a
+	username = strings.TrimSpace(username)
+	if !ValidUsername(username) {
+		return ErrInvalidUsername
 	}
-	a.failures++
-	a.lastFailure = time.Now()
-	if a.failures >= maxLoginFailures {
-		a.lockedUntil = time.Now().Add(loginLockDuration)
-		a.failures = 0
-		log.Printf("[Auth] IP %s locked out for %s after repeated failed logins", ip, loginLockDuration)
+	if err := checkNewPassword(password); err != nil {
+		return err
 	}
-}
-
-// clearFailures resets the failure counter after a successful login
-func (m *Manager) clearFailures(ip string) {
-	m.mu.Lock()
-	delete(m.failed, ip)
-	m.mu.Unlock()
-}
-
-// Logout invalidates a session
-func (m *Manager) Logout(token string) {
-	m.mu.Lock()
-	delete(m.sessions, token)
-	m.mu.Unlock()
-	m.saveSessions()
-}
-
-// ValidateToken checks if a session token is valid
-func (m *Manager) ValidateToken(token string) (*Session, bool) {
-	m.mu.RLock()
-	session, ok := m.sessions[token]
-	m.mu.RUnlock()
-
-	if !ok {
-		return nil, false
-	}
-
-	if time.Now().After(session.ExpiresAt) {
-		m.mu.Lock()
-		delete(m.sessions, token)
-		m.mu.Unlock()
-		return nil, false
-	}
-
-	return session, true
-}
-
-// GetSessions returns all active sessions
-func (m *Manager) GetSessions() []Session {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	var sessions []Session
-	now := time.Now()
-	for _, s := range m.sessions {
-		if s.ExpiresAt.After(now) {
-			sessions = append(sessions, *s)
-		}
-	}
-	return sessions
-}
-
-// Middleware returns HTTP middleware that enforces authentication
-// Paths in skipPaths are accessible without authentication
-func (m *Manager) Middleware(next http.Handler, skipPaths []string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Skip auth for certain paths
-		for _, path := range skipPaths {
-			if strings.HasPrefix(r.URL.Path, path) {
-				next.ServeHTTP(w, r)
-				return
-			}
-		}
-
-		// Static files don't need auth
-		if !strings.HasPrefix(r.URL.Path, "/api/") {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		// If auth is not configured, allow all API access
-		if !m.IsConfigured() {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		// Check Authorization header
-		token := ""
-		authHeader := r.Header.Get("Authorization")
-		if strings.HasPrefix(authHeader, "Bearer ") {
-			token = strings.TrimPrefix(authHeader, "Bearer ")
-		}
-
-		// Also check cookie
-		if token == "" {
-			if cookie, err := r.Cookie("sowa_session"); err == nil {
-				token = cookie.Value
-			}
-		}
-
-		// Also check query parameter (for SSE, WebSocket)
-		if token == "" {
-			token = r.URL.Query().Get("token")
-		}
-
-		if token == "" {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-			return
-		}
-
-		if _, valid := m.ValidateToken(token); !valid {
-			http.Error(w, `{"error":"session expired"}`, http.StatusUnauthorized)
-			return
-		}
-
-		next.ServeHTTP(w, r)
-	})
-}
-
-// ChangePassword changes the admin password
-func (m *Manager) ChangePassword(oldPassword, newPassword string) error {
-	if !verifyPassword(oldPassword, m.cfg.Auth.PasswordHash) {
-		return fmt.Errorf("current password is incorrect")
-	}
-	if len(newPassword) < minPasswordLength {
-		return fmt.Errorf("new password must be at least %d characters", minPasswordLength)
-	}
-
-	hash := hashPassword(newPassword)
-	err := m.cfg.Update(func(cfg *config.Config) {
-		cfg.Auth.PasswordHash = hash
-	})
+	hash, err := HashPassword(password)
 	if err != nil {
 		return err
 	}
+	taken := false
+	err = m.cfg.Update(func(c *config.Config) {
+		if taken = c.Auth.PasswordHash != ""; !taken {
+			c.Auth.Username, c.Auth.PasswordHash = username, hash
+		}
+	})
+	if taken {
+		return ErrAlreadySetUp // somebody else was faster
+	}
+	if err == nil {
+		m.RevokeOthers("") // those of an account that was reset
+	}
+	return err
+}
 
-	// Invalidate all sessions
-	m.mu.Lock()
-	m.sessions = make(map[string]*Session)
-	m.mu.Unlock()
-	m.saveSessions()
-
+func checkNewPassword(password string) error {
+	switch {
+	case len([]rune(password)) < MinPasswordLength:
+		return ErrWeakPassword
+	case len(password) > maxPasswordBytes:
+		return ErrLongPassword
+	}
 	return nil
 }
 
-// cleanupLoop removes expired sessions periodically
-func (m *Manager) cleanupLoop() {
-	ticker := time.NewTicker(15 * time.Minute)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		m.mu.Lock()
-		now := time.Now()
-		removed := 0
-		for token, session := range m.sessions {
-			if now.After(session.ExpiresAt) {
-				delete(m.sessions, token)
-				removed++
-			}
-		}
-		// Drop stale brute-force tracking entries
-		for ip, a := range m.failed {
-			if now.After(a.lockedUntil) && now.Sub(a.lastFailure) > time.Hour {
-				delete(m.failed, ip)
-			}
-		}
-		m.mu.Unlock()
-		if removed > 0 {
-			m.saveSessions()
-		}
+// Login checks credentials and creates a session; it returns the token
+func (m *Manager) Login(username, password, ip, userAgent string) (string, error) {
+	user, hash := m.creds()
+	if hash == "" {
+		return "", ErrNotConfigured
 	}
-}
-
-// ==================== Session Persistence ====================
-
-func (m *Manager) sessionsFilePath() string {
-	return filepath.Join(config.GetConfigDir(), "sessions.json")
-}
-
-// saveSessions persists active sessions so restarts keep admins logged in
-func (m *Manager) saveSessions() {
-	m.mu.RLock()
-	list := make([]*Session, 0, len(m.sessions))
-	for _, s := range m.sessions {
-		list = append(list, s)
+	if rem := m.lockedFor(ip); rem > 0 {
+		return "", &LockedError{Remaining: rem}
 	}
-	m.mu.RUnlock()
-
-	data, err := json.MarshalIndent(list, "", "  ")
-	if err != nil {
-		return
+	// One after the other: otherwise a burst of parallel attempts gets around
+	// the lock and keeps the processor busy
+	select {
+	case m.waiting <- struct{}{}:
+		defer func() { <-m.waiting }()
+	default:
+		return "", ErrBusy
 	}
-	// 0600: the file contains session tokens
-	if err := os.WriteFile(m.sessionsFilePath(), data, 0600); err != nil {
-		log.Printf("[Auth] Warning: failed to persist sessions: %v", err)
+	m.checking.Lock()
+	defer m.checking.Unlock()
+	if rem := m.lockedFor(ip); rem > 0 {
+		return "", &LockedError{Remaining: rem}
 	}
-}
-
-// loadSessions restores previously persisted, still-valid sessions
-func (m *Manager) loadSessions() {
-	data, err := os.ReadFile(m.sessionsFilePath())
-	if err != nil {
-		return // no previous sessions
+	userOK := subtle.ConstantTimeCompare([]byte(strings.TrimSpace(username)), []byte(user)) == 1
+	passOK := VerifyPassword(password, hash)
+	if !userOK || !passOK {
+		m.recordFailure(ip)
+		log.Printf("[Auth] Failed login for %q from %s", username, ip)
+		return "", ErrInvalidLogin
 	}
-
-	var list []*Session
-	if err := json.Unmarshal(data, &list); err != nil {
-		log.Printf("[Auth] Warning: failed to parse sessions file: %v", err)
-		return
-	}
-
-	now := time.Now()
-	restored := 0
 	m.mu.Lock()
-	for _, s := range list {
-		if s != nil && s.Token != "" && s.ExpiresAt.After(now) {
-			m.sessions[s.Token] = s
-			restored++
+	delete(m.failed, ip)
+	m.mu.Unlock()
+
+	if needsRehash(hash) {
+		if nh, err := HashPassword(password); err == nil {
+			_ = m.cfg.Update(func(c *config.Config) { c.Auth.PasswordHash = nh })
+			log.Printf("[Auth] Password hash upgraded")
+		}
+	}
+	token := m.newSession(user, ip, userAgent)
+	log.Printf("[Auth] %s logged in from %s", user, ip)
+	return token, nil
+}
+
+func (m *Manager) ttl() time.Duration {
+	var h int
+	m.cfg.Read(func(c *config.Config) { h = c.Auth.SessionTTL })
+	if h <= 0 {
+		h = 720
+	}
+	return time.Duration(h) * time.Hour
+}
+
+func (m *Manager) newSession(user, ip, ua string) string {
+	raw := make([]byte, 32)
+	_, _ = rand.Read(raw)
+	token := hex.EncodeToString(raw)
+	id := make([]byte, 6)
+	_, _ = rand.Read(id)
+	if len(ua) > 200 {
+		ua = ua[:200]
+	}
+	now := time.Now()
+	s := &session{
+		ID: hex.EncodeToString(id), TokenHash: hashToken(token), Username: user,
+		Created: now, LastSeen: now, Expires: now.Add(m.ttl()), IP: ip, UserAgent: ua,
+	}
+	m.mu.Lock()
+	m.sessions[s.TokenHash] = s
+	m.dirty = true
+	m.mu.Unlock()
+	m.save(false)
+	return token
+}
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// Validate checks a token and extends the session (sliding expiry)
+func (m *Manager) Validate(token, ip string) (SessionInfo, bool) {
+	if token == "" || len(token) > 128 {
+		return SessionInfo{}, false
+	}
+	h := hashToken(token)
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[h]
+	if !ok {
+		return SessionInfo{}, false
+	}
+	if now.After(s.Expires) {
+		delete(m.sessions, h)
+		m.dirty = true
+		return SessionInfo{}, false
+	}
+	if now.Sub(s.LastSeen) > touchInterval {
+		s.LastSeen = now
+		s.Expires = now.Add(m.ttl())
+		if ip != "" {
+			s.IP = ip
+		}
+		m.dirty = true
+	}
+	return info(s, true), true
+}
+
+func info(s *session, current bool) SessionInfo {
+	return SessionInfo{ID: s.ID, Created: s.Created, LastSeen: s.LastSeen, Expires: s.Expires,
+		IP: s.IP, UserAgent: s.UserAgent, Current: current}
+}
+
+// Logout ends the session of a token
+func (m *Manager) Logout(token string) {
+	m.mu.Lock()
+	delete(m.sessions, hashToken(token))
+	m.dirty = true
+	m.mu.Unlock()
+	m.save(false)
+}
+
+// Sessions lists active sessions; currentToken marks the caller's one
+func (m *Manager) Sessions(currentToken string) []SessionInfo {
+	cur := hashToken(currentToken)
+	now := time.Now()
+	m.mu.Lock()
+	out := make([]SessionInfo, 0, len(m.sessions))
+	for h, s := range m.sessions {
+		if now.Before(s.Expires) {
+			out = append(out, info(s, h == cur))
 		}
 	}
 	m.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].LastSeen.After(out[j].LastSeen) })
+	return out
+}
 
-	if restored > 0 {
-		log.Printf("[Auth] Restored %d active session(s)", restored)
+// Revoke ends a session by ID
+func (m *Manager) Revoke(id string) bool {
+	m.mu.Lock()
+	found := false
+	for h, s := range m.sessions {
+		if s.ID == id {
+			delete(m.sessions, h)
+			found = true
+		}
+	}
+	if found {
+		m.dirty = true
+	}
+	m.mu.Unlock()
+	m.save(false)
+	return found
+}
+
+// RevokeOthers ends every session except the caller's
+func (m *Manager) RevokeOthers(currentToken string) int {
+	cur := hashToken(currentToken)
+	m.mu.Lock()
+	n := 0
+	for h := range m.sessions {
+		if h != cur {
+			delete(m.sessions, h)
+			n++
+		}
+	}
+	m.dirty = n > 0 || m.dirty
+	m.mu.Unlock()
+	m.save(false)
+	return n
+}
+
+// confirm checks the password of the signed-in administrator
+func (m *Manager) confirm(password string) bool {
+	m.checking.Lock()
+	defer m.checking.Unlock()
+	_, hash := m.creds()
+	return VerifyPassword(password, hash)
+}
+
+// ChangePassword sets a new password and signs out all other sessions
+func (m *Manager) ChangePassword(currentToken, oldPassword, newPassword string) error {
+	if !m.confirm(oldPassword) {
+		return ErrWrongPassword
+	}
+	if err := checkNewPassword(newPassword); err != nil {
+		return err
+	}
+	nh, err := HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	if err := m.cfg.Update(func(c *config.Config) { c.Auth.PasswordHash = nh }); err != nil {
+		return err
+	}
+	m.RevokeOthers(currentToken)
+	log.Printf("[Auth] Password changed")
+	return nil
+}
+
+// ChangeUsername renames the admin account (password confirmation needed)
+func (m *Manager) ChangeUsername(password, newName string) error {
+	if !m.confirm(password) {
+		return ErrWrongPassword
+	}
+	newName = strings.TrimSpace(newName)
+	if !ValidUsername(newName) {
+		return ErrInvalidUsername
+	}
+	return m.cfg.Update(func(c *config.Config) { c.Auth.Username = newName })
+}
+
+// ---------------------------------------------------------------------
+// Brute-force protection
+// ---------------------------------------------------------------------
+
+func (m *Manager) lockedFor(ip string) time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if a, ok := m.failed[ip]; ok && time.Now().Before(a.lockedUntil) {
+		return time.Until(a.lockedUntil)
+	}
+	return 0
+}
+
+func (m *Manager) recordFailure(ip string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.failed[ip]
+	if a == nil {
+		a = &attempts{}
+		m.failed[ip] = a
+	}
+	a.failures++
+	a.last = time.Now()
+	if a.failures >= maxLoginFailures {
+		a.lockedUntil = time.Now().Add(loginLockDuration)
+		a.failures = 0
+		log.Printf("[Auth] %s locked out for %s after repeated failed logins", ip, loginLockDuration)
 	}
 }
 
-// ==================== Password Hashing ====================
+// ---------------------------------------------------------------------
+// Persistence and housekeeping
+// ---------------------------------------------------------------------
 
-// hashPassword creates a salted PBKDF2-SHA256 hash in the format
-// pbkdf2:sha256:<iterations>:<salt-hex>:<key-hex>
-func hashPassword(password string) string {
+func (m *Manager) loop() {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case <-t.C:
+			now := time.Now()
+			m.mu.Lock()
+			for h, s := range m.sessions {
+				if now.After(s.Expires) {
+					delete(m.sessions, h)
+					m.dirty = true
+				}
+			}
+			for ip, a := range m.failed {
+				if now.After(a.lockedUntil) && now.Sub(a.last) > time.Hour {
+					delete(m.failed, ip)
+				}
+			}
+			m.mu.Unlock()
+			m.save(false)
+		}
+	}
+}
+
+func (m *Manager) save(force bool) {
+	m.saving.Lock()
+	defer m.saving.Unlock()
+	m.mu.Lock()
+	if !m.dirty && !force {
+		m.mu.Unlock()
+		return
+	}
+	list := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		list = append(list, s)
+	}
+	data, err := json.MarshalIndent(list, "", "  ")
+	m.dirty = false
+	m.mu.Unlock()
+	if err != nil {
+		return
+	}
+	if err := config.WriteFileAtomic(m.path, data, 0600); err != nil {
+		log.Printf("[Auth] Failed to save sessions: %v", err)
+		m.mu.Lock()
+		m.dirty = true // try again in a minute
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) load() {
+	data, err := os.ReadFile(m.path)
+	if err != nil {
+		return
+	}
+	var list []*session
+	if err := json.Unmarshal(data, &list); err != nil {
+		return
+	}
+	now := time.Now()
+	for _, s := range list {
+		// Sessions of 1.x stored raw tokens: they are dropped (users log in again)
+		if s == nil || s.TokenHash == "" || s.ID == "" || now.After(s.Expires) {
+			continue
+		}
+		m.sessions[s.TokenHash] = s
+	}
+}
+
+// ---------------------------------------------------------------------
+// Password hashing: pbkdf2:<hash>:<iterations>:<salt-hex>:<key-hex>
+// ---------------------------------------------------------------------
+
+// HashPassword hashes a password with a random salt
+func HashPassword(password string) (string, error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
-		// Extremely unlikely; fall back to a time-derived salt rather
-		// than storing an unsalted hash
-		fallback := sha256.Sum256([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
-		copy(salt, fallback[:16])
+		return "", err
 	}
-	key := pbkdf2Key([]byte(password), salt, pbkdf2Iterations, pbkdf2KeyLen)
-	return fmt.Sprintf("pbkdf2:sha256:%d:%s:%s",
-		pbkdf2Iterations, hex.EncodeToString(salt), hex.EncodeToString(key))
+	key, err := pbkdf2.Key(sha512.New, password, salt, pbkdf2Iterations, pbkdf2KeyLen)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("pbkdf2:sha512:%d:%s:%s", pbkdf2Iterations, hex.EncodeToString(salt), hex.EncodeToString(key)), nil
 }
 
-// verifyPassword checks a password against a stored hash. It supports the
-// current PBKDF2 format and the legacy unsalted SHA-256 format.
-func verifyPassword(password, stored string) bool {
-	if stored == "" {
+// VerifyPassword checks a password against a stored hash: the current format,
+// PBKDF2-SHA256 (1.5) and the unsalted format of older versions
+func VerifyPassword(password, stored string) bool {
+	if stored == "" || len(password) > maxPasswordBytes {
 		return false
 	}
-	if strings.HasPrefix(stored, "pbkdf2:sha256:") {
-		parts := strings.Split(stored, ":")
-		if len(parts) != 5 {
-			return false
-		}
-		iter, err := strconv.Atoi(parts[2])
-		if err != nil || iter <= 0 || iter > 10_000_000 {
-			return false
-		}
-		salt, err := hex.DecodeString(parts[3])
-		if err != nil {
-			return false
-		}
-		want, err := hex.DecodeString(parts[4])
-		if err != nil || len(want) == 0 {
-			return false
-		}
-		got := pbkdf2Key([]byte(password), salt, iter, len(want))
-		return subtle.ConstantTimeCompare(got, want) == 1
+	if !strings.HasPrefix(stored, "pbkdf2:") {
+		legacy := sha256.Sum256([]byte(password + legacySalt))
+		return subtle.ConstantTimeCompare([]byte(hex.EncodeToString(legacy[:])), []byte(stored)) == 1
 	}
-
-	// Legacy pre-1.5.0 format: sha256(password + static salt)
-	legacy := sha256.Sum256([]byte(password + legacySalt))
-	return subtle.ConstantTimeCompare(
-		[]byte(hex.EncodeToString(legacy[:])), []byte(stored)) == 1
+	parts := strings.Split(stored, ":")
+	if len(parts) != 5 {
+		return false
+	}
+	iter, err := strconv.Atoi(parts[2])
+	if err != nil || iter <= 0 || iter > 10_000_000 {
+		return false
+	}
+	salt, err1 := hex.DecodeString(parts[3])
+	want, err2 := hex.DecodeString(parts[4])
+	if err1 != nil || err2 != nil || len(want) == 0 {
+		return false
+	}
+	var got []byte
+	switch parts[1] {
+	case "sha512":
+		got, err = pbkdf2.Key(sha512.New, password, salt, iter, len(want))
+	case "sha256":
+		got, err = pbkdf2.Key(sha256.New, password, salt, iter, len(want))
+	default:
+		return false
+	}
+	return err == nil && subtle.ConstantTimeCompare(got, want) == 1
 }
 
-// isLegacyHash reports whether a stored hash uses the old unsalted format
-func isLegacyHash(stored string) bool {
-	return stored != "" && !strings.HasPrefix(stored, "pbkdf2:")
-}
-
-// pbkdf2Key implements PBKDF2 (RFC 2898) with HMAC-SHA256 using only the
-// standard library, so no extra dependencies are required.
-func pbkdf2Key(password, salt []byte, iter, keyLen int) []byte {
-	prf := hmac.New(sha256.New, password)
-	hashLen := prf.Size()
-	numBlocks := (keyLen + hashLen - 1) / hashLen
-
-	var buf [4]byte
-	dk := make([]byte, 0, numBlocks*hashLen)
-	u := make([]byte, hashLen)
-	for block := 1; block <= numBlocks; block++ {
-		prf.Reset()
-		prf.Write(salt)
-		buf[0] = byte(block >> 24)
-		buf[1] = byte(block >> 16)
-		buf[2] = byte(block >> 8)
-		buf[3] = byte(block)
-		prf.Write(buf[:4])
-		dk = prf.Sum(dk)
-		t := dk[len(dk)-hashLen:]
-		copy(u, t)
-		for n := 2; n <= iter; n++ {
-			prf.Reset()
-			prf.Write(u)
-			u = u[:0]
-			u = prf.Sum(u)
-			for x := range u {
-				t[x] ^= u[x]
-			}
-		}
-	}
-	return dk[:keyLen]
-}
-
-// generateToken creates a random session token
-func generateToken() string {
-	bytes := make([]byte, 32)
-	if _, err := rand.Read(bytes); err != nil {
-		// Fallback
-		return fmt.Sprintf("%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(bytes)
+// needsRehash reports whether a stored hash should be upgraded
+func needsRehash(stored string) bool {
+	return !strings.HasPrefix(stored, fmt.Sprintf("pbkdf2:sha512:%d:", pbkdf2Iterations))
 }
